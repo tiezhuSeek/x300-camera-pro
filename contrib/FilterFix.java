@@ -7,31 +7,28 @@ import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.lang.reflect.Modifier;
 import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.function.Supplier;
 
-/** PD2509 / VivoCamera 16.3.2.62. Never mutate the shared FilterDataBase. */
+/** 拍照 / 专业 / 人文 旗舰与经典隐藏滤镜注入（动态匹配高分辨率数组，已移除重复的 stylecolor_new_zeiss_nature 并按标题去重）。 */
 public final class FilterFix {
-    private static final String TAG = "X300Fix";
-    private static final String CAM = "com.android.camera.";
     private static final String KEY = "pref_camera_filter_key";
 
-    // Style-color / tone items added before divider (Ultra/X300s/X500)
+    // 分隔线前的基础色调（已移除与「自然」重复的 stylecolor_new_zeiss_nature）
     private static final String[] ULTRA_BASIC = {
-        "warm_light", "cold_shadow", "sunny", "stylecolor_new_zeiss_nature"
+        "warm_light", "cold_shadow", "sunny"
     };
-    // Cinema / film / B&W items added after divider in photo & advanced.
-    // layer_black is left out: selecting it makes the X300 camera fail to open.
+    // 分隔线后的电影 / 胶片 / 黑白（已移除会导致 X300 打开摄像头失败的 layer_black）
     private static final String[] ULTRA_FILMS = {
         "classicmovie", "modern", "muted", "vibrant",
         "american_movies", "france_movies", "japanese_movies", "silent",
         "classic_film", "retro_film", "high_contrast_black_white"
     };
-    // Additional hidden city / travel / classic filters already bundled in X300 APK
+    // 本机内置的隐藏城市 / 风景 / 经典滤镜
     private static final String[] CLASSIC_PACK = {
         "blackgold_city", "cyberpunk", "kamakura_story", "provence",
         "old_dream", "whispers_of_autumn", "withequanimity", "morocco",
@@ -39,17 +36,10 @@ public final class FilterFix {
         "smalltown", "blackcurrant", "bubble", "greenland", "feeling", "rosa"
     };
 
-    private static final Set<String> TRACED_IDS = new HashSet<>();
     private static final ThreadLocal<String> scopedMode = new ThreadLocal<>();
-    private static final ThreadLocal<String> renderId = new ThreadLocal<>();
-    private static volatile String lastRequest, lastPreview;
     private static boolean installed;
 
     private FilterFix() {}
-
-    private static Class<?> load(ClassLoader cl, String suffix) throws ClassNotFoundException {
-        return Class.forName(CAM + suffix, false, cl);
-    }
 
     private static boolean valid(Context ctx, Class<?> arrays, String id) {
         try {
@@ -62,8 +52,7 @@ public final class FilterFix {
             } finally {
                 a.recycle();
             }
-        } catch (Throwable e) {
-            Log.i(TAG, "filter skip missing " + id + ": " + e.getClass().getSimpleName());
+        } catch (Throwable ignored) {
             return false;
         }
     }
@@ -72,99 +61,35 @@ public final class FilterFix {
         return "photo".equals(mode) || "advanced".equals(mode) || "humanities".equals(mode);
     }
 
-    private static void report(String stage, String mode, Object result) {
-        if (!(result instanceof List)) return;
-        try {
-            List<?> rows = (List<?>) result;
-            List<String> hits = new ArrayList<>();
-            for (Object row : rows) {
-                if (row == null) continue;
-                String id = (String) row.getClass().getField("id").get(row);
-                if (TRACED_IDS.contains(id)) {
-                    hits.add(id + "=" + row.getClass().getField("name").get(row));
-                }
-            }
-            Log.i(TAG, "filter " + stage + " mode=" + mode + " rows=" + rows.size() + " present=" + hits.size());
-        } catch (Throwable e) {
-            Log.i(TAG, "filter report: " + e);
+    /** 收集所有机型的高分辨率滤镜列表引用，避免写死某款机型（如 X300_ricoh）。 */
+    private static Set<Object> highResLists(Class<?> db) {
+        Set<Object> lists = new HashSet<>();
+        for (Field f : db.getFields()) {
+            if (!Modifier.isStatic(f.getModifiers()) || !f.getName().startsWith("high_resolution_names_")) continue;
+            try {
+                Object v = f.get(null);
+                if (v instanceof List) lists.add(v);
+            } catch (Throwable ignored) {}
         }
-    }
-
-    private static void traceRender(ClassLoader cl) {
-        try {
-            Class<?> entity = load(cl, "additionnew.api.filter.FilterDataEntity");
-            final Field idField = entity.getField("id");
-            XposedBridge.hookMethod(load(cl, "additionnew.filter.FilterAddition").getDeclaredMethod(
-                    "setFilterRenderRequest", boolean.class, entity,
-                    load(cl, "additionnew.filter.FilterAddition$StyleFilterRenderMode")), new XC_MethodHook() {
-                @Override
-                protected void beforeHookedMethod(MethodHookParam p) {
-                    renderId.remove();
-                    try {
-                        String id = p.args[1] == null ? null : (String) idField.get(p.args[1]);
-                        if (id != null && TRACED_IDS.contains(id)) {
-                            renderId.set(id);
-                            if (!id.equals(lastRequest)) {
-                                lastRequest = id;
-                                Log.i(TAG, "filter render-request id=" + id + " source=" + p.args[2]);
-                            }
-                        } else {
-                            lastRequest = null;
-                            lastPreview = null;
-                        }
-                    } catch (Throwable ignored) {}
-                }
-                @Override
-                protected void afterHookedMethod(MethodHookParam p) {
-                    renderId.remove();
-                }
-            });
-            Class<?> type = load(cl, "constant.glrender.RenderRequestType");
-            XposedBridge.hookMethod(Class.forName("m7.q", false, cl).getDeclaredMethod(
-                    "g", type, Object[].class), new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam p) {
-                    String id = renderId.get();
-                    if (id == null || id.equals(lastPreview) || p.hasThrowable()) return;
-                    if (!(p.args[0] instanceof Enum) || !"PREVIEW_FILTER_RENDER_REQUEST".equals(
-                            ((Enum<?>) p.args[0]).name()) || !(p.args[1] instanceof Object[])) return;
-                    Object[] args = (Object[]) p.args[1];
-                    if (args.length < 2 || !(args[0] instanceof String) || !(args[1] instanceof Float)) return;
-                    lastPreview = id;
-                    Log.i(TAG, "filter preview-actor id=" + id + " filterValue=" + args[0] + " level=" + args[1]);
-                }
-            });
-        } catch (Throwable e) {
-            Log.i(TAG, "filter render diagnostic unavailable: " + e);
-        }
+        return lists;
     }
 
     @SuppressWarnings("unchecked")
-    public static synchronized void install(final ClassLoader cl, final boolean ultraPack, final boolean classicPack) {
+    public static synchronized void install(ClassLoader cl, final boolean ultraPack, final boolean classicPack) {
         if (installed || (!ultraPack && !classicPack)) return;
-        TRACED_IDS.clear();
-        if (ultraPack) {
-            for (String s : ULTRA_BASIC) TRACED_IDS.add(s);
-            for (String s : ULTRA_FILMS) TRACED_IDS.add(s);
-            TRACED_IDS.add("humanity_gelatin_silver");
-        }
-        if (classicPack) {
-            for (String s : CLASSIC_PACK) TRACED_IDS.add(s);
-        }
         try {
-            final Class<?> module = load(cl, "setting.CameraModuleIdInfo");
-            final Class<?> lens = load(cl, "setting.CameraIdInfo");
+            Class<?> module = Class.forName(Cam.PKG + "setting.CameraModuleIdInfo", false, cl);
+            Class<?> lens = Class.forName(Cam.PKG + "setting.CameraIdInfo", false, cl);
             final Method moduleId = module.getMethod("getModuleId");
             final Method isFront = lens.getMethod("isFront");
-            final Class<?> pref = load(cl, "setting.preference.UIListPreference");
+            Class<?> pref = Class.forName(Cam.PKG + "setting.preference.UIListPreference", false, cl);
             final Method key = pref.getMethod("getKey");
-            final Field context = load(cl, "setting.preference.ListPreference").getDeclaredField("mContext");
-            context.setAccessible(true);
-            final Class<?> arrays = load(cl, "additionnew.R$array");
-            final Class<?> db = load(cl, "featureconfig.configuration.database.FilterDataBase");
-            final Field hiRes = db.getField("high_resolution_names_string_X300_ricoh");
-            Method reset = load(cl, "setting.SettingSupportManager").getDeclaredMethod(
-                    "resetFilters", Map.class, module, lens);
+            final Field context = Cam.findField(pref, "mContext");
+            final Class<?> arrays = Class.forName(Cam.PKG + "additionnew.R$array", false, cl);
+            final Class<?> db = Class.forName(Cam.PKG + "featureconfig.configuration.database.FilterDataBase", false, cl);
+            final Set<Object> hiRes = highResLists(db);
+            Method reset = Class.forName(Cam.PKG + "setting.SettingSupportManager", false, cl)
+                    .getDeclaredMethod("resetFilters", Map.class, module, lens);
             Method init = pref.getDeclaredMethod("initPreferenceData", List.class);
 
             XposedBridge.hookMethod(reset, new XC_MethodHook() {
@@ -173,8 +98,10 @@ public final class FilterFix {
                     scopedMode.remove();
                     try {
                         String mode = (String) moduleId.invoke(p.args[1]);
-                        if (target(mode) && Boolean.FALSE.equals(isFront.invoke(p.args[2]))) scopedMode.set(mode);
-                    } catch (Throwable e) { Log.i(TAG, "filter scope: " + e); }
+                        if (target(mode) && Boolean.FALSE.equals(isFront.invoke(p.args[2]))) {
+                            scopedMode.set(mode);
+                        }
+                    } catch (Throwable ignored) {}
                 }
                 @Override
                 protected void afterHookedMethod(MethodHookParam p) {
@@ -188,11 +115,19 @@ public final class FilterFix {
                     String mode = scopedMode.get();
                     if (mode == null || !(p.args[0] instanceof List)) return;
                     try {
-                        if (!KEY.equals(key.invoke(p.thisObject)) || p.args[0] == hiRes.get(null)) return;
+                        if (!KEY.equals(key.invoke(p.thisObject))) return;
                         List<String> original = (List<String>) p.args[0];
-                        if (!original.contains("ricoh_gr") || !original.contains("stylecolor_film")) return;
+                        for (Object skip : hiRes) {
+                            if (skip == original) return;
+                        }
+                        if (original.isEmpty()
+                                || (!original.contains("stylecolor_film")
+                                && !original.contains("stylecolor_vivid")
+                                && !original.contains("ricoh_gr"))) return;
                         Context ctx = (Context) context.get(p.thisObject);
                         List<String> out = new ArrayList<>(original);
+                        out.remove("stylecolor_new_zeiss_nature");
+
                         int split = out.indexOf("divider");
                         if (split < 0) split = out.size();
                         if (ultraPack) {
@@ -223,43 +158,24 @@ public final class FilterFix {
                             }
                             out.add(cursor++, id);
                         }
-                        List<String> delta = new ArrayList<>(out);
-                        delta.removeAll(original);
-                        delta.remove("divider");
-                        if (!delta.isEmpty()) p.args[0] = out;
-                        Log.i(TAG, "filter input mode=" + mode + " before=" + original.size()
-                                + " after=" + out.size() + " added=" + delta.size() + " " + delta);
-                    } catch (Throwable e) { Log.i(TAG, "filter unchanged: " + e); }
-                }
-                @Override
-                protected void afterHookedMethod(MethodHookParam p) {
-                    String mode = scopedMode.get();
-                    if (mode == null) return;
-                    try {
-                        if (KEY.equals(key.invoke(p.thisObject))) report("preference", mode, p.getResult());
-                    } catch (Throwable e) { Log.i(TAG, "filter preference: " + e); }
+
+                        List<String> deduped = Cam.dedupByTitle(ctx, arrays, "cfg_filter_", out);
+                        if (!deduped.equals(original)) {
+                            p.args[0] = deduped;
+                            Trace.i("filter " + mode + " " + original.size() + " -> " + deduped.size());
+                        }
+                    } catch (Throwable t) {
+                        Log.w(Cam.TAG, "filter unchanged: " + t);
+                    }
                 }
             });
 
             installed = true;
-            Log.i(TAG, "filter hooks installed ultra=" + ultraPack + " classic=" + classicPack);
-        } catch (Throwable e) {
-            Log.i(TAG, "filter install failed: " + e);
-            return;
+            HealthReport.put("filter", (ultraPack ? "U" : "") + (classicPack ? "C" : ""));
+            Trace.i("filter ready ultra=" + ultraPack + " classic=" + classicPack);
+        } catch (Throwable t) {
+            HealthReport.put("filter", "err");
+            Log.w(Cam.TAG, "filter install failed: " + t);
         }
-        try {
-            XposedBridge.hookMethod(load(cl, "additionnew.filter.FilterAdapter").getDeclaredConstructor(
-                    List.class, Supplier.class, int.class, boolean.class, String.class, boolean.class),
-                    new XC_MethodHook() {
-                        @Override
-                        protected void afterHookedMethod(MethodHookParam p) {
-                            String mode = (String) p.args[4];
-                            if (target(mode) && Boolean.FALSE.equals(p.args[5])) report("adapter", mode, p.args[0]);
-                        }
-                    });
-        } catch (Throwable e) {
-            Log.i(TAG, "filter adapter diagnostic unavailable: " + e);
-        }
-        traceRender(cl);
     }
 }

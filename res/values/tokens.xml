@@ -1,96 +1,96 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!--
-  Matte Sculpt 设计 Token，数值来自根目录 DESIGN.md。
-  颜色、圆角、间距、字号只在这里定义；界面代码经 Kit.java 取用，不要在别处写死数值。
-  dp 字号属于版式（数字、标签、行值），sp 字号随系统字体大小缩放（标题、说明）。
+  Liquid Glass 设计 Token（参考 21ar/open-ui x9hPn0NUw-liquid-glass、站酷、UI Notes 飓风相机 v1.8）。
+  所有颜色、圆角、间距、字号只在这里定义；界面代码经 Kit.java 取用。
 -->
 <resources>
-    <!-- 底色与表面 -->
-    <color name="canvas">#191919</color>
-    <color name="tile">#2B2B2D</color>
-    <color name="raised">#3A3A3D</color>
-    <color name="mute">#55555A</color>
-    <color name="divider">#1FFFFFFF</color>
-    <color name="inverse">#FFFFFF</color>
+    <!-- 深海蓝黑底色 -->
+    <color name="canvas">#040814</color>
+    <color name="canvas_deep">#02040B</color>
 
-    <!-- 文字 -->
-    <color name="text_1">#FFFFFF</color>
-    <color name="text_2">#A8A8AC</color>
-    <color name="text_3">#6E6E73</color>
-    <color name="on_inverse">#191919</color>
-    <color name="on_inverse_2">#5C5C61</color>
-    <color name="on_inverse_raised">#1A191919</color>
+    <!-- 多层半透明玻璃表面 -->
+    <color name="glass_surface_hi">#421F366A</color>
+    <color name="glass_surface">#36122144</color>
+    <color name="glass_surface_lo">#2A0A142C</color>
+    <color name="glass_raised_hi">#4E2D4F8E</color>
+    <color name="glass_raised">#3A1E3566</color>
+    <color name="glass_dock_hi">#5E284785</color>
+    <color name="glass_dock">#4C162B58</color>
+    <color name="glass_active_pill_hi">#785EDBFF</color>
+    <color name="glass_active_pill_lo">#522368FF</color>
+    <color name="glass_hero_save_hi">#644BE2FF</color>
+    <color name="glass_hero_save">#4A1C5CE8</color>
+    <color name="glass_hero_save_lo">#420F2C74</color>
+    <color name="glass_input">#480B152C</color>
 
-    <!-- 信号色：青只填数据，琥珀只给一枚提醒胶囊，红只属于雕塑旋钮 -->
-    <color name="signal_cyan">#12B5F5</color>
-    <color name="signal_amber">#F8A808</color>
-    <color name="signal_red">#F02A3E</color>
+    <!-- 双角方向高光描边 -->
+    <color name="rim_top_left">#88FFFFFF</color>
+    <color name="rim_mid">#1CFFFFFF</color>
+    <color name="rim_bottom_right">#585CE1FF</color>
+    <color name="rim_active">#C47BEBFF</color>
+    <color name="rim_subtle">#40B8D8FF</color>
+    <color name="caustic_sheen">#24FFFFFF</color>
+    <color name="divider">#22CFE5FF</color>
 
-    <!-- 雕塑旋钮的黏土色，只在 DialView 和应用图标里用 -->
-    <color name="clay_skirt_light">#E83245</color>
-    <color name="clay_skirt">#C01D31</color>
-    <color name="clay_shade">#7C0D1D</color>
-    <color name="clay_crease">#4E0611</color>
-    <color name="clay_lip">#FF8A8C</color>
-    <color name="clay_cap_1">#FF6E73</color>
-    <color name="clay_cap_2">#F7404F</color>
-    <color name="clay_cap_4">#C91D32</color>
-    <color name="clay_cap_5">#9E1426</color>
-    <color name="clay_groove">#7A0C1C</color>
-    <color name="clay_pointer">#F6EFEF</color>
-    <color name="scale_off">#5A5A5F</color>
+    <!-- 光学文字层 -->
+    <color name="text_1">#F5F9FF</color>
+    <color name="text_2">#A9BBD9</color>
+    <color name="text_3">#6D82A6</color>
+    <color name="on_accent">#041122</color>
+
+    <!-- 光学信号色 -->
+    <color name="accent_cyan">#4CE1FF</color>
+    <color name="accent_cobalt">#2B6BFF</color>
+    <color name="accent_violet">#6D4CFF</color>
+    <color name="signal_amber">#FFB547</color>
+    <color name="signal_emerald">#48F0B6</color>
+    <color name="scale_off">#38FFFFFF</color>
+    <color name="mute">#28FFFFFF</color>
+    <color name="inverse">#F2F8FF</color>
 
     <!-- 圆角 -->
-    <dimen name="radius_field">16dp</dimen>
-    <dimen name="radius_tile">24dp</dimen>
-    <dimen name="radius_wide">26dp</dimen>
+    <dimen name="radius_badge">13dp</dimen>
+    <dimen name="radius_field">14dp</dimen>
+    <dimen name="radius_tile">22dp</dimen>
+    <dimen name="radius_wide">24dp</dimen>
     <dimen name="radius_full">999dp</dimen>
 
     <!-- 间距 -->
     <dimen name="page_margin">16dp</dimen>
     <dimen name="header_inset">4dp</dimen>
-    <dimen name="tile_gap">12dp</dimen>
-    <dimen name="tile_padding">16dp</dimen>
-    <dimen name="tile_padding_wide">18dp</dimen>
-    <dimen name="caption_inset">20dp</dimen>
-    <dimen name="leader_gap">10dp</dimen>
-    <dimen name="object_inset">12dp</dimen>
-
-    <!-- 组件尺寸 -->
-    <dimen name="hero_height">316dp</dimen>
-    <dimen name="hero_height_compact">272dp</dimen>
-    <dimen name="object_size">156dp</dimen>
-    <dimen name="object_size_compact">138dp</dimen>
-    <dimen name="plate_height">116dp</dimen>
-    <dimen name="leader_row">32dp</dimen>
+    <dimen name="tile_gap">10dp</dimen>
+    <dimen name="tile_padding">14dp</dimen>
+    <dimen name="tile_padding_wide">16dp</dimen>
     <dimen name="hairline">1dp</dimen>
-    <dimen name="strip_height">6dp</dimen>
+    <dimen name="strip_height">5dp</dimen>
     <dimen name="strip_gap">4dp</dimen>
-    <dimen name="chip_height">36dp</dimen>
-    <dimen name="capsule_height">26dp</dimen>
-    <dimen name="field_height">48dp</dimen>
-    <dimen name="field_outline">1.5dp</dimen>
-    <dimen name="round_key">38dp</dimen>
-    <dimen name="touch_min">44dp</dimen>
+    <dimen name="chip_height">32dp</dimen>
+    <dimen name="capsule_height">28dp</dimen>
+    <dimen name="field_height">44dp</dimen>
+    <dimen name="badge_size">40dp</dimen>
+    <dimen name="row_height">66dp</dimen>
+    <dimen name="bento_height">96dp</dimen>
+    <dimen name="action_height">48dp</dimen>
+    <dimen name="segment_height">46dp</dimen>
+    <dimen name="stage_height">156dp</dimen>
+    <dimen name="object_size">108dp</dimen>
     <dimen name="toggle_width">52dp</dimen>
-    <dimen name="toggle_height">32dp</dimen>
-    <dimen name="tab_bar_height">62dp</dimen>
-    <dimen name="tab_bar_side">24dp</dimen>
-    <dimen name="tab_bar_bottom">22dp</dimen>
-    <dimen name="tab_glyph">22dp</dimen>
-    <dimen name="scroll_tail">104dp</dimen>
+    <dimen name="toggle_height">30dp</dimen>
+    <dimen name="tab_bar_height">60dp</dimen>
+    <dimen name="tab_bar_side">16dp</dimen>
+    <dimen name="tab_bar_bottom">16dp</dimen>
+    <dimen name="tab_glyph">20dp</dimen>
+    <dimen name="scroll_tail">96dp</dimen>
 
     <!-- 字号 -->
-    <dimen name="type_hero">148dp</dimen>
-    <dimen name="type_hero_compact">132dp</dimen>
-    <dimen name="type_plate">60dp</dimen>
-    <dimen name="type_row_value">17dp</dimen>
+    <dimen name="type_metric">42sp</dimen>
+    <dimen name="type_metric_sub">18sp</dimen>
+    <dimen name="type_screen_title">22sp</dimen>
+    <dimen name="type_bento_title">15.5sp</dimen>
+    <dimen name="type_row_title">16sp</dimen>
+    <dimen name="type_field">15sp</dimen>
+    <dimen name="type_prose">12.5sp</dimen>
     <dimen name="type_label">11dp</dimen>
-    <dimen name="type_label_small">10dp</dimen>
+    <dimen name="type_label_small">10.5dp</dimen>
     <dimen name="type_tab">10dp</dimen>
-    <dimen name="type_screen_title">28sp</dimen>
-    <dimen name="type_tile_title">25sp</dimen>
-    <dimen name="type_row_title">19sp</dimen>
-    <dimen name="type_field">16sp</dimen>
-    <dimen name="type_prose">15sp</dimen>
 </resources>

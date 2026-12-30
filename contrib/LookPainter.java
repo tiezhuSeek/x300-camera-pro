@@ -4,7 +4,10 @@ import android.graphics.Bitmap;
 import android.opengl.GLES20;
 import android.opengl.GLUtils;
 
-/** 录像画面送进编码器之前，用相机自带的 1024x32 颜色表上色。算法和取值方式与预览用的那张表一致。 */
+/**
+ * 录像画面送进编码器之前，用相机自带的 1024x32 颜色表上色。算法和取值方式与预览一致。
+ * v2.7.0 优化：复用 GlState 实例、链接期一次性缓存全部 Uniform/Attrib 句柄，热路径零堆分配与零 glGetError 同步。
+ */
 final class LookPainter {
     private static final String VERTEX = "attribute vec4 aPos;varying vec2 vUv;"
             + "void main(){gl_Position=vec4(aPos.xy,0.0,1.0);vUv=aPos.zw;}";
@@ -18,21 +21,35 @@ final class LookPainter {
             + "gl_FragColor=vec4(mix(v,mix(a,d,b-lo),uLevel),c.a);}";
     private static final float[] QUAD = {-1, -1, 0, 0, 1, -1, 1, 0, -1, 1, 0, 1, 1, 1, 1, 1};
 
+    private final GlState glState = new GlState();
     private int program, buffer, table, output, target, width, height;
+    private int aPosLoc = -1, uTexLoc = -1, uLutLoc = -1, uLevelLoc = -1;
     private String loaded;
     private boolean broken;
 
     /** 返回上好色的贴图；没有滤镜或出错时把原图交回去，录像照常。 */
     int paint(int texture, int width, int height, AppLook look) {
         if (broken || look == null || look.level <= 0 || width <= 0 || height <= 0) return texture;
-        GlState state = new GlState();
+        boolean checkError = false;
+        glState.save(true);
         try {
             if (program == 0) {
                 program = GlState.program(VERTEX, FRAGMENT);
                 buffer = GlState.vertices(QUAD);
+                aPosLoc = GLES20.glGetAttribLocation(program, "aPos");
+                uTexLoc = GLES20.glGetUniformLocation(program, "uTex");
+                uLutLoc = GLES20.glGetUniformLocation(program, "uLut");
+                uLevelLoc = GLES20.glGetUniformLocation(program, "uLevel");
+                checkError = true;
             }
-            if (!look.asset.equals(loaded)) load(look);
-            if (target == 0 || this.width != width || this.height != height) resize(width, height);
+            if (!look.asset.equals(loaded)) {
+                load(look);
+                checkError = true;
+            }
+            if (target == 0 || this.width != width || this.height != height) {
+                resize(width, height);
+                checkError = true;
+            }
 
             GLES20.glDisable(GLES20.GL_SCISSOR_TEST);
             GLES20.glDisable(GLES20.GL_BLEND);
@@ -43,17 +60,18 @@ final class LookPainter {
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, table);
             GLES20.glActiveTexture(GLES20.GL_TEXTURE0);
             GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, texture);
-            GLES20.glUniform1i(GLES20.glGetUniformLocation(program, "uTex"), 0);
-            GLES20.glUniform1i(GLES20.glGetUniformLocation(program, "uLut"), 1);
-            GLES20.glUniform1f(GLES20.glGetUniformLocation(program, "uLevel"), look.level);
-            GlState.quad(program, buffer, 0);
+            GLES20.glUniform1i(uTexLoc, 0);
+            GLES20.glUniform1i(uLutLoc, 1);
+            GLES20.glUniform1f(uLevelLoc, look.level);
+            GlState.quad(aPosLoc, buffer, 0);
             return output;
         } catch (RuntimeException e) {
             broken = true;
+            checkError = true;
             Trace.w("look: recording stays uncoloured: " + e);
             return texture;
         } finally {
-            state.restore("look");
+            glState.restore("look", true, checkError);
         }
     }
 

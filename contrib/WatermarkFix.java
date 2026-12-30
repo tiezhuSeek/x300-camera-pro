@@ -4,29 +4,33 @@ import android.content.Context;
 import android.util.Log;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
+import java.io.ByteArrayOutputStream;
 import java.io.InputStream;
 import java.lang.reflect.Constructor;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Collections;
-import java.util.HashSet;
+import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
-import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
+import org.json.JSONArray;
+import org.json.JSONObject;
 
-/** PD2509 16.3.2.62, WMVersion.V7. Unlocks all bundled local V7 photo templates across 3 ROMs. */
+/**
+ * 解锁本机自带 V7 照片水印模板并解除过期/pending 限制（动态挂当前机型 FeatureConfig）。
+ * 兼容 VivoCamera 双仓结构：直接打包的 assets/<dir>/photo.apk，以及去重仓 assets/wmfinalimage-res/<md5>.apk（index.json）。
+ */
 public final class WatermarkFix {
-    private static final String TAG = "X300Fix";
-    private static final String BASE = "com.android.camera.featureconfig.configuration.watermark.";
-    private static final String CFG = "com.android.camera.featureconfig.FeatureConfig_meat_PD2509";
+    private static final String BASE = Cam.PKG + "featureconfig.configuration.watermark.";
+    private static final String FINAL_IMAGE_DIR = "wmfinalimage-res";
 
-    // Ultra / X300s / S60 Pro, Zeiss, Blue, Retro, Travel & AuraLight (12 local templates)
     private static final String[] PRO_IDS = {
         "BORDER_ZEISS_UP_DOWN_PHOTO",
         "BORDER_BLUE_IMG",
@@ -42,7 +46,6 @@ public final class WatermarkFix {
         "FEATURE_PHOTO_AURALIGHT"
     };
 
-    // Collab: S60 LuoXiaoHei / Sky + Disney 2026 x5 (7 local templates)
     private static final String[] COLLAB_IDS = {
         "BORDER_PHOTO_LUOXIAOHEI",
         "BORDER_PHOTO_SKY",
@@ -53,7 +56,6 @@ public final class WatermarkFix {
         "DISNEY_DONALD_DUCK_PHOTO_2026"
     };
 
-    // Campus / Graduation (13 local templates, optional)
     private static final String[] CAMPUS_IDS = {
         "BORDER_CAMPUS_SUBJECT_PHOTO",
         "CAMPUS_BADGE_PHOTO",
@@ -70,33 +72,40 @@ public final class WatermarkFix {
         "BORDER_CAMPUS_BADGE_ZHEJIANG_UP_DOWN_PHOTO"
     };
 
+    private static boolean installed;
+
+    private final ClassLoader loader;
+    private final Object cfg;
     private final LinkedHashSet<String> allowed = new LinkedHashSet<>();
-    private final Method getId, getAll, selected, setSelected, setEndTime, photo;
+    private final Method getId, getAll, setSelected, setEndTime, photo;
     private final Method resource, setResourceFile, getItems, setItems, assetsMap;
-    private final Method uriToFile, fileExists, androidCtxInst, androidCtxGet;
+    private final Method uriToFile, fileExists;
     private final Field pool;
     private final Constructor<?> copy;
-    private final Class<?> json, tmpl, utils, cfgCls, pendingCls;
+    private final Class<?> json, tmpl, utils, pendingCls;
     private final Map<String, Boolean> assetCache = new ConcurrentHashMap<>();
     private final AtomicBoolean loggedSupport = new AtomicBoolean();
-    private final Set<String> loggedResolved = Collections.synchronizedSet(new HashSet<>());
+    private final AtomicBoolean emittedHealth = new AtomicBoolean();
+    private volatile Map<String, String> finalImageIndex;
     private volatile String lastStrToTmplLog = "";
 
     private WatermarkFix(ClassLoader loader, boolean wmPro, boolean wmCollab, boolean wmCampus) throws Exception {
+        this.loader = loader;
+        this.cfg = Cam.featureConfig(loader);
+        if (cfg == null) throw new IllegalStateException("FeatureConfig.instance unavailable");
+
         if (wmPro) allowed.addAll(Arrays.asList(PRO_IDS));
         if (wmCollab) allowed.addAll(Arrays.asList(COLLAB_IDS));
         if (wmCampus) allowed.addAll(Arrays.asList(CAMPUS_IDS));
 
         json = Class.forName(BASE + "WatermarkOnlineJSON", false, loader);
         tmpl = Class.forName(BASE + "WMOnlineTempl", false, loader);
-        utils = Class.forName("com.android.camera.utils.watermark.WatermarkUtils", false, loader);
-        cfgCls = Class.forName(CFG, false, loader);
+        utils = Class.forName(Cam.PKG + "utils.watermark.WatermarkUtils", false, loader);
         pendingCls = Class.forName(BASE + "WMOnlineTemplateConfig", false, loader);
         pool = Class.forName(BASE + "WatermarkOnlinePool", false, loader).getField("onLinePool");
         copy = tmpl.getConstructor(tmpl);
         getId = tmpl.getMethod("getTemplateId");
         getAll = json.getMethod("getAllSupportTmpl");
-        selected = tmpl.getMethod("isSelected");
         setSelected = tmpl.getMethod("setSelected", boolean.class);
         setEndTime = tmpl.getMethod("setEndTime", String.class);
         photo = tmpl.getMethod("isPhoto");
@@ -107,21 +116,19 @@ public final class WatermarkFix {
         assetsMap = utils.getDeclaredMethod("getWatermarkAssetsMap");
         assetsMap.setAccessible(true);
 
-        Class<?> transferCls = Class.forName("com.android.camera.utils.watermark.WMTransferDataUtils", false, loader);
+        Class<?> transferCls = Class.forName(Cam.PKG + "utils.watermark.WMTransferDataUtils", false, loader);
         uriToFile = transferCls.getMethod("getUriToFileName", String.class);
         fileExists = transferCls.getMethod("getCameraORGalleryFileNameIsExist", String.class);
-
-        Class<?> androidCtxCls = Class.forName("com.android.camera.globalclass.AndroidContext", false, loader);
-        androidCtxInst = androidCtxCls.getMethod("instance");
-        androidCtxGet = androidCtxCls.getMethod("get");
     }
 
-    public static void install(ClassLoader loader, boolean wmPro, boolean wmCollab, boolean wmCampus) {
-        if (!wmPro && !wmCollab && !wmCampus) return;
+    public static synchronized void install(ClassLoader loader, boolean wmPro, boolean wmCollab, boolean wmCampus) {
+        if (installed || (!wmPro && !wmCollab && !wmCampus)) return;
         try {
             new WatermarkFix(loader, wmPro, wmCollab, wmCampus).attach();
+            installed = true;
         } catch (Throwable t) {
-            Log.w(TAG, "WM V7 skipped: " + t);
+            HealthReport.put("wm", "err");
+            Log.w(Cam.TAG, "WM V7 skipped: " + t);
         }
     }
 
@@ -130,15 +137,6 @@ public final class WatermarkFix {
         try {
             Map<String, String> map = (Map<String, String>) assetsMap.invoke(null);
             return map == null ? null : map.get(id);
-        } catch (Throwable t) {
-            return null;
-        }
-    }
-
-    private Context getAppContext() {
-        try {
-            Object inst = androidCtxInst.invoke(null);
-            return inst == null ? null : (Context) androidCtxGet.invoke(inst);
         } catch (Throwable t) {
             return null;
         }
@@ -154,6 +152,42 @@ public final class WatermarkFix {
         }
     }
 
+    private Map<String, String> loadFinalImageIndex(Context context) {
+        Map<String, String> cached = finalImageIndex;
+        if (cached != null) return cached;
+        synchronized (this) {
+            if (finalImageIndex != null) return finalImageIndex;
+            Map<String, String> map = new HashMap<>();
+            try (InputStream in = context.getAssets().open(FINAL_IMAGE_DIR + "/index.json")) {
+                ByteArrayOutputStream bos = new ByteArrayOutputStream();
+                byte[] buf = new byte[4096];
+                int n;
+                while ((n = in.read(buf)) != -1) bos.write(buf, 0, n);
+                JSONArray arr = new JSONArray(new String(bos.toByteArray(), StandardCharsets.UTF_8));
+                for (int i = 0; i < arr.length(); i++) {
+                    JSONObject obj = arr.optJSONObject(i);
+                    if (obj == null) continue;
+                    String name = obj.optString("templateName", "");
+                    String file = obj.optString("apkFileName", "");
+                    if (!name.isEmpty() && !file.isEmpty()) map.put(name, file);
+                }
+            } catch (Throwable ignored) {
+                // 旧版相机没有 wmfinalimage-res/index.json 时直接按 photo.apk 校验。
+            }
+            finalImageIndex = Collections.unmodifiableMap(map);
+            return finalImageIndex;
+        }
+    }
+
+    private boolean isValidZipAsset(Context context, String assetPath) {
+        if (assetPath == null || assetPath.isEmpty()) return false;
+        try (InputStream in = context.getAssets().open(assetPath)) {
+            return in.read() == 'P' && in.read() == 'K' && in.read() == 3 && in.read() == 4;
+        } catch (Exception ignored) {
+            return false;
+        }
+    }
+
     private boolean hasAssetsCached(Context context, String id) {
         Boolean cached = assetCache.get(id);
         if (cached != null) return cached;
@@ -164,31 +198,32 @@ public final class WatermarkFix {
     }
 
     private void attach() throws Exception {
-        // 1. Sync supportWatermarkTmpl() so FeatureManager.isSupportWatermarkTmpl() returns true everywhere
-        XposedBridge.hookMethod(cfgCls.getDeclaredMethod("supportWatermarkTmpl"), new XC_MethodHook() {
+        XposedBridge.hookMethod(Cam.findMethod(cfg.getClass(), "supportWatermarkTmpl"), new XC_MethodHook() {
             @Override
             protected void afterHookedMethod(MethodHookParam p) {
-                if (p.hasThrowable() || !(p.getResult() instanceof String[])) return;
+                if (p.hasThrowable() || p.thisObject != cfg || !(p.getResult() instanceof String[])) return;
                 String[] orig = (String[]) p.getResult();
+                Context ctx = Cam.appContext(loader);
                 LinkedHashSet<String> merged = new LinkedHashSet<>(Arrays.asList(orig));
                 int before = merged.size();
-                merged.addAll(allowed);
+                for (String id : allowed) {
+                    if (ctx == null || hasAssetsCached(ctx, id)) merged.add(id);
+                }
                 if (merged.size() > before) {
                     p.setResult(merged.toArray(new String[0]));
                     if (loggedSupport.compareAndSet(false, true)) {
-                        Log.i(TAG, "WM supportWatermarkTmpl " + before + " -> " + merged.size());
+                        Trace.i("WM supportWatermarkTmpl " + before + " -> " + merged.size());
                     }
                 }
             }
         });
 
-        // 2. Suppress pending download state for bundled local APKs so cards never show download arrows
         XposedBridge.hookMethod(pendingCls.getMethod("putPending", String.class, tmpl), new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam p) {
                 if (!(p.args[0] instanceof String)) return;
                 String id = (String) p.args[0];
-                if (allowed.contains(id) && hasAssetsCached(getAppContext(), id)) {
+                if (allowed.contains(id) && hasAssetsCached(Cam.appContext(loader), id)) {
                     p.setResult(null);
                 }
             }
@@ -198,13 +233,12 @@ public final class WatermarkFix {
             protected void afterHookedMethod(MethodHookParam p) {
                 if (!Boolean.TRUE.equals(p.getResult()) || !(p.args[0] instanceof String)) return;
                 String id = (String) p.args[0];
-                if (allowed.contains(id) && hasAssetsCached(getAppContext(), id)) {
+                if (allowed.contains(id) && hasAssetsCached(Cam.appContext(loader), id)) {
                     p.setResult(Boolean.FALSE);
                 }
             }
         });
 
-        // 3. Inject missing local templates directly into coreMap via strToTmpl and sanitize undownloaded URLs
         XposedBridge.hookMethod(json.getMethod("strToTmpl", String.class), new XC_MethodHook() {
             @Override
             @SuppressWarnings("unchecked")
@@ -213,14 +247,15 @@ public final class WatermarkFix {
                 try {
                     Map<String, Object> map = (Map<String, Object>) p.getResult();
                     if (!map.containsKey("DEFAULT_PHOTO")) return;
-                    Context ctx = getAppContext();
+                    Context ctx = Cam.appContext(loader);
                     Map<?, ?> onlinePool = (Map<?, ?>) pool.get(null);
                     if (ctx == null || onlinePool == null) return;
 
+                    int validCount = 0;
                     List<String> injected = new ArrayList<>();
-                    List<String> cleaned = new ArrayList<>();
                     for (String id : allowed) {
                         if (!hasAssetsCached(ctx, id)) continue;
+                        validCount++;
                         Object poolObj = onlinePool.get(id);
                         Object existing = map.get(id);
                         if (existing != null) {
@@ -231,17 +266,12 @@ public final class WatermarkFix {
                                 if (poolObj != null) {
                                     Object curItems = getItems.invoke(existing);
                                     if (!(curItems instanceof List) || ((List<?>) curItems).isEmpty()) {
-                                        Object cloned = copy.newInstance(poolObj);
-                                        Object defItems = getItems.invoke(cloned);
-                                        if (defItems instanceof List) {
-                                            setItems.invoke(existing, defItems);
-                                        }
+                                        Object defItems = getItems.invoke(copy.newInstance(poolObj));
+                                        if (defItems instanceof List) setItems.invoke(existing, defItems);
                                     }
                                 }
-                                cleaned.add(id);
                             }
-                        } else {
-                            if (poolObj == null || !Boolean.TRUE.equals(photo.invoke(poolObj))) continue;
+                        } else if (poolObj != null && Boolean.TRUE.equals(photo.invoke(poolObj))) {
                             Object entry = copy.newInstance(poolObj);
                             setSelected.invoke(entry, false);
                             setEndTime.invoke(entry, "");
@@ -250,21 +280,23 @@ public final class WatermarkFix {
                             injected.add(id);
                         }
                     }
-                    if (!injected.isEmpty() || !cleaned.isEmpty()) {
-                        String summary = "WM strToTmpl injected=" + injected.size() + " " + injected
-                                + " cleaned=" + cleaned.size() + " " + cleaned + " total=" + map.size();
+                    HealthReport.put("wm", validCount + "/" + allowed.size());
+                    if (emittedHealth.compareAndSet(false, true)) {
+                        HealthReport.emit();
+                    }
+                    if (!injected.isEmpty()) {
+                        String summary = "WM strToTmpl injected=" + injected.size() + " valid=" + validCount + "/" + allowed.size() + " total=" + map.size();
                         if (!summary.equals(lastStrToTmplLog)) {
                             lastStrToTmplLog = summary;
-                            Log.i(TAG, summary);
+                            Trace.i(summary);
                         }
                     }
                 } catch (Throwable t) {
-                    Log.w(TAG, "WM strToTmpl skipped: " + t);
+                    Log.w(Cam.TAG, "WM strToTmpl skipped: " + t);
                 }
             }
         });
 
-        // 4. Recognize bundled local APKs whenever not downloaded on disk
         XposedBridge.hookMethod(utils.getMethod("isInsideTemplateResource", tmpl), new XC_MethodHook() {
             @Override
             protected void afterHookedMethod(MethodHookParam p) {
@@ -272,33 +304,13 @@ public final class WatermarkFix {
                 try {
                     String id = (String) getId.invoke(p.args[0]);
                     if (!allowed.contains(id)) return;
-                    String file = (String) resource.invoke(p.args[0]);
-                    if (isDownloadedOnDisk(file)) return;
+                    if (isDownloadedOnDisk((String) resource.invoke(p.args[0]))) return;
                     String dir = assetDirFor(id);
                     if (dir != null && dir.startsWith(id + "-")) p.setResult(true);
-                } catch (Throwable t) { Log.w(TAG, "WM resource unchanged: " + t); }
+                } catch (Throwable ignored) {}
             }
         });
 
-        XposedBridge.hookMethod(utils.getMethod("resolveApkName", tmpl), new XC_MethodHook() {
-            @Override
-            protected void afterHookedMethod(MethodHookParam p) {
-                if (p.args[0] == null) return;
-                try {
-                    String id = (String) getId.invoke(p.args[0]);
-                    if (allowed.contains(id)) {
-                        String dir = assetDirFor(id);
-                        boolean ok = dir != null && dir.equals(p.getResult());
-                        String key = id + ":" + ok + ":" + p.getResult();
-                        if (loggedResolved.add(key)) {
-                            Log.i(TAG, "WM resource " + id + " local=" + ok + " resolved=" + p.getResult());
-                        }
-                    }
-                } catch (Throwable t) { Log.w(TAG, "WM resource readback skipped: " + t); }
-            }
-        });
-
-        // 5. Clear endTime & undownloaded resourceFile when persisting selection
         for (final String name : new String[]{"updateCurrentTmpl", "updateOtherTmpl"}) {
             XposedBridge.hookMethod(json.getMethod(name, tmpl), new XC_MethodHook() {
                 @Override
@@ -310,33 +322,16 @@ public final class WatermarkFix {
                         if (!allowed.contains(id) || !Boolean.TRUE.equals(photo.invoke(item))) return;
                         setEndTime.invoke(item, "");
                         String rf = (String) resource.invoke(item);
-                        if (rf != null && !rf.isEmpty() && !isDownloadedOnDisk(rf)) {
-                            setResourceFile.invoke(item, "");
-                        }
+                        if (rf != null && !rf.isEmpty() && !isDownloadedOnDisk(rf)) setResourceFile.invoke(item, "");
                         Map<String, Object> state = stateOf(p.thisObject);
                         if (!state.containsKey(id) && state.containsKey("DEFAULT_PHOTO")) {
                             state.put(id, item);
-                            Log.i(TAG, "WM editor added " + id + " to " + name);
                         }
-                    } catch (Throwable t) { Log.w(TAG, "WM editor skipped: " + t); }
-                }
-                @Override
-                protected void afterHookedMethod(MethodHookParam p) {
-                    try {
-                        Object item = p.args[0];
-                        if (item == null) return;
-                        String id = (String) getId.invoke(item);
-                        if (!allowed.contains(id)) return;
-                        Object saved = stateOf(p.thisObject).get(id);
-                        if (saved != null) {
-                            Log.i(TAG, "WM " + name + " id=" + id + " selected=" + selected.invoke(saved));
-                        }
-                    } catch (Throwable t) { Log.w(TAG, "WM readback skipped: " + t); }
+                    } catch (Throwable ignored) {}
                 }
             });
         }
 
-        // 6. Fallback: clear endTime on already-present enabled items when WatermarkOnlineJSON loads
         XposedBridge.hookMethod(json.getDeclaredConstructor(String.class), new XC_MethodHook() {
             @Override
             protected void afterHookedMethod(MethodHookParam p) {
@@ -351,7 +346,8 @@ public final class WatermarkFix {
             }
         });
 
-        Log.i(TAG, "WM V7 ready count=" + allowed.size());
+        HealthReport.put("wm", "ready/" + allowed.size());
+        Trace.i("WM V7 ready target=" + allowed.size());
     }
 
     @SuppressWarnings("unchecked")
@@ -359,19 +355,18 @@ public final class WatermarkFix {
         return (Map<String, Object>) getAll.invoke(j);
     }
 
+    /**
+     * 校验内置 V7 模板资源完整：
+     * 1) assets/<dir>/edit.apk 必须为有效 ZIP；
+     * 2) 拍照成图包满足「assets/<dir>/photo.apk 为有效 ZIP」或「存在于 wmfinalimage-res/index.json 且对应 MD5 APK 为有效 ZIP」。
+     */
     private boolean hasAssets(Context context, String id) {
         String dir = assetDirFor(id);
         if (dir == null || dir.isEmpty()) return false;
         String prefix = dir + "/";
-        // The coordinates template is drawn from PAG files and ships without photo.apk, on the X500 as well.
-        String[] parts = "GEOGRAPHIC_PHOTO".equals(id) ? new String[]{"edit.apk"} : new String[]{"photo.apk", "edit.apk"};
-        for (String name : parts) {
-            try (InputStream in = context.getAssets().open(prefix + name)) {
-                if (in.read() != 'P' || in.read() != 'K' || in.read() != 3 || in.read() != 4) return false;
-            } catch (Exception missing) {
-                return false;
-            }
-        }
-        return true;
+        if (!isValidZipAsset(context, prefix + "edit.apk")) return false;
+        if (isValidZipAsset(context, prefix + "photo.apk")) return true;
+        String indexedApk = loadFinalImageIndex(context).get(id);
+        return indexedApk != null && isValidZipAsset(context, FINAL_IMAGE_DIR + "/" + indexedApk);
     }
 }

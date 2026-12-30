@@ -4,7 +4,6 @@ import android.app.Activity;
 import android.content.Context;
 import android.content.Intent;
 import android.content.SharedPreferences;
-import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
 import android.os.Bundle;
 import android.provider.MediaStore;
@@ -15,11 +14,11 @@ import android.text.TextWatcher;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.View;
-import android.view.WindowInsets;
 import android.view.inputmethod.EditorInfo;
 import android.view.inputmethod.InputMethodManager;
 import android.widget.EditText;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ScrollView;
 import android.widget.TextView;
@@ -30,337 +29,367 @@ import java.util.ArrayList;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import static io.github.z905888415_beep.x300camerapro.Options.*;
 
 public final class MainActivity extends Activity {
-    /** 一项功能在界面上的全部文字。 */
     private static final class Feature {
         final int bit;
-        final String title, source, amount, detail;
+        final String badge, title, subtitle;
 
-        Feature(int bit, String title, String source, String amount, String detail) {
+        Feature(int bit, String badge, String title, String subtitle) {
             this.bit = bit;
+            this.badge = badge;
             this.title = title;
-            this.source = source;
-            this.amount = amount;
-            this.detail = detail;
+            this.subtitle = subtitle;
         }
+    }
+
+    /** 集中管理页面状态，避免字段散落与配置重建丢失同步结果。 */
+    private static final class UiState {
+        String saved;
+        String savedModel = "";
+        String cameraConfig;
+        String cameraHealth;
+        boolean busy;
+        boolean ready;
+        boolean sharedReady;
+        int tab;
     }
 
     private static final String[] TAB_NAMES = {"总览", "专业", "滤镜", "水印"};
     private static final int[] TAB_GLYPHS = {R.drawable.glyph_overview, R.drawable.glyph_pro,
             R.drawable.glyph_filter, R.drawable.glyph_watermark};
-    private static final String[] PAGE_TITLES = {"X300 相机增强", "专业与电影风格", "滤镜与人像风格", "相机水印"};
+    private static final String[] PAGE_TITLES = {"X300 相机增强", "专业影像", "色彩滤镜", "相机水印"};
+    private static final String[] PRESET_LABELS = {"推荐预设", "全部开启", "原厂纯净"};
+    private static final int[] PRESET_VALUES = {RECOMMENDED, AVAILABLE, 0};
 
     private static final Feature[][] PAGES = {
         {},
         {
-            new Feature(PRO_VIDEO, "专业录像 V4 与 LUT", "Ultra · 推荐", "V4",
-                    "启用 V4 布局、新版白平衡，并修复 Log 模式下 LUT 切换（灰片 / Rec.709 / HLG）。本机只认自带的 Log LUT，导入的 .cube 会显示成 Rec.709。"),
-            new Feature(HUMAN, "人文街拍 3.5 Pro", "Ultra · 推荐", "6 档画幅",
-                    "扩展测光选项与 6 档画幅比例。"),
-            new Feature(FILM_STYLE, "录像电影风格", "X500 融合版 · 可选", "24 FPS",
-                    "电影感 / 电影色调、24fps 与电影边框水印。电影组 6 款由相机 App 上色，4K 也能用；冷白、负片等原厂滤镜仍只到 1080p 30fps，选它们会切到 1080p。"),
+            new Feature(PRO_VIDEO, "V4", "专业录像 V4", "新版布局 · 白平衡 · Log LUT"),
+            new Feature(HUMAN, "3.5", "人文街拍 Pro", "专业测光 · 6 档画幅比例"),
+            new Feature(FILM_STYLE, "24P", "电影风格模式", "电影色调 · 24帧 · 黑边水印"),
         },
         {
-            new Feature(PHOTO_ULTRA, "旗舰与电影胶片滤镜", "Ultra + S60 · 推荐", "15 款",
-                    "拍照 / 专业 / 人文补充暖光、冷影、晴天、新蔡司自然、人文银盐、经典电影、当代、柔灰、浓彩等。"),
-            new Feature(PORTRAIT_S60, "S60 拍立得与人像", "S60 + Ultra · 推荐", "12 款",
-                    "拍立得生动 / 冷胶 / 拾遗 / 暖阳，S60 人像 8 款（前后置），风光补新蔡司自然。"),
-            new Feature(VIDEO_LUT, "录像与电影人像 LUT", "Ultra · 推荐", "22 款",
-                    "补全 5207 / 5219、经典电影、中性白、清冷银盐、日光胶片等。驱动不认这些颜色，录像时改由相机 App 上色；HDR、Log 和 60 帧以上不生效。"),
-            new Feature(PHOTO_CLASSIC, "经典城市风景滤镜", "本机隐藏 · 可选", "19 款",
-                    "拍照 / 专业补充黑金城市、赛博朋克、镰仓、新宿、普罗旺斯等隐藏滤镜。"),
+            new Feature(PHOTO_ULTRA, "15", "旗舰胶片滤镜", "暖光 · 冷影 · 晴天 · 人文银盐"),
+            new Feature(PORTRAIT_S60, "12", "S60 拍立得人像", "拍立得四色 · 前后置人像"),
+            new Feature(VIDEO_LUT, "4K", "全 4K 录像 LUT", "29 款统一管线 · 8bit 满量程"),
+            new Feature(PHOTO_CLASSIC, "19", "经典城市滤镜", "黑金 · 赛博 · 镰仓 · 普罗旺斯"),
         },
         {
-            new Feature(WM_PRO, "旗舰复古旅拍水印", "三机型 + X500 · 推荐", "12 款",
-                    "蔡司上下边、蓝图边框、色调边框、双框定制、复古时间戳、地点虚化、签到、柔光环，新增坐标无框。"),
-            new Feature(WM_COLLAB, "联名限定水印", "已解除过期限制 · 推荐", "7 款",
-                    "罗小黑、光遇，上海迪士尼 2026 五款（米奇、朱迪、布鲁托、奇奇蒂蒂、唐老鸭）。"),
-            new Feature(WM_CAMPUS, "高校限定水印", "V7 模板 · 可选", "13 款",
-                    "毕业季、校徽、留言、华科、浙大校园系列。"),
+            new Feature(WM_PRO, "12", "旗舰旅拍水印", "蔡司 · 蓝图 · 打卡 · 坐标无框"),
+            new Feature(WM_COLLAB, "7", "联名限定水印", "罗小黑 · 光遇 · 迪士尼 2026"),
+            new Feature(WM_CAMPUS, "13", "高校限定水印", "毕业季 · 校徽 · 华科 · 浙大"),
         },
     };
 
-    /** 按钮文字与写进水印的机型；空串为跟随手机。 */
     private static final String[][] MODELS = {
-        {"跟随手机", ""}, {"X300 PRO", "vivo X300 Pro"}, {"X300 ULTRA", "vivo X300 Ultra"},
-        {"X300S", "vivo X300s"}, {"X500", "vivo X500"}, {"X500 PRO", "vivo X500 Pro"},
+        {"跟随手机", ""}, {"X300 Pro", "vivo X300 Pro"}, {"X300 Ultra", "vivo X300 Ultra"},
+        {"X300s", "vivo X300s"}, {"X500", "vivo X500"}, {"X500 Pro", "vivo X500 Pro"},
     };
 
-    /** 每页一块白色反转块：说明当前配置，并放保存动作。 */
-    private final class SavePanel {
-        final TextView changes = kit.label("", R.color.on_inverse_2);
-        final TextView title = kit.title("", R.dimen.type_tile_title, R.color.on_inverse);
-        final TextView detail = kit.prose("", R.color.on_inverse_2);
-        final LinearLayout keys = kit.row();
-
-        LinearLayout build() {
-            LinearLayout tile = kit.wideTile(R.color.inverse);
-            tile.addView(kit.caption(kit.label("当前配置", R.color.on_inverse_2), changes), Kit.fill(0));
-            tile.addView(title, Kit.fill(kit.dp(10)));
-            tile.addView(detail, Kit.fill(kit.dp(6)));
-            keys.addView(kit.roundKey(R.drawable.glyph_restart, "保存并重开相机", true, v -> save(true)));
-            keys.addView(new View(MainActivity.this), new LinearLayout.LayoutParams(0, 1, 1));
-            keys.addView(kit.roundKey(R.drawable.glyph_save, "仅保存", false, v -> save(false)));
-            tile.addView(keys, Kit.fill(kit.dp(12)));
-            return tile;
-        }
-    }
-
+    private final UiState ui = new UiState();
     private final Map<Integer, ToggleView> switches = new LinkedHashMap<>();
-    private final List<SavePanel> panels = new ArrayList<>();
-    private final List<View> pages = new ArrayList<>();
+    private final List<ScrollView> pages = new ArrayList<>();
     private final List<View> tabs = new ArrayList<>();
-    private final List<TextView> plateHints = new ArrayList<>();
-    private final List<NumeralView> plateNumbers = new ArrayList<>();
     private final List<TextView> modelChips = new ArrayList<>();
-    private final StripView[] strips = new StripView[PAGES.length];
-    private final TextView[] pageCounts = new TextView[PAGES.length];
-    private final TextView[] pageStates = new TextView[PAGES.length];
+    private final TextView[] pageSubs = new TextView[PAGES.length];
+    private final TextView[] statusTexts = new TextView[PAGES.length];
+    private final TextView[] bentoCounts = new TextView[PAGES.length];
+    private final ExecutorService executor = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "x300-user-action");
+        t.setDaemon(true);
+        return t;
+    });
 
     private Kit kit;
     private SharedPreferences prefs;
+    private LiquidBackdropView backdrop;
+    private FrostedBarLayout tabBar;
+    private FrameLayout applyOrb;
+    private TextView metricCount, metricMode, wmSub, syncStatus, syncSub, modelValue;
+    private StripView heroStrip;
     private DialView dial;
-    private NumeralView heroNumber;
-    private TextView heroMode, checkResult, cameraValue, savedValue, modelValue, modelLength;
+    private SegmentedGlassView presetSeg;
     private EditText modelField;
-    private String saved, savedModel, cameraConfig;
-    private boolean busy, ready;
-    private boolean sharedReady;
-    private int tab;
+    private volatile Process activeProc;
 
     @SuppressWarnings("deprecation")
     private SharedPreferences openPrefs() {
         try {
             SharedPreferences sp = getSharedPreferences(PREF, MODE_WORLD_READABLE);
-            sharedReady = true;
+            ui.sharedReady = true;
             return sp;
         } catch (SecurityException e) {
-            sharedReady = false;
+            ui.sharedReady = false;
             return getSharedPreferences(PREF, MODE_PRIVATE);
         }
     }
-
-    // ---- 页面 ----
 
     @Override
     protected void onCreate(Bundle state) {
         super.onCreate(state);
         kit = new Kit(this);
         prefs = openPrefs();
-        saved = prefs.getString(KEY, null);
-        savedModel = cleanModel(prefs.getString(MODEL_KEY, ""));
+        ui.saved = prefs.getString(KEY, null);
+        ui.savedModel = cleanModel(prefs.getString(MODEL_KEY, ""));
+        if (state != null) {
+            ui.cameraConfig = state.getString("cameraConfig", null);
+            ui.cameraHealth = state.getString("cameraHealth", null);
+        }
 
         FrameLayout root = new FrameLayout(this);
-        root.setBackgroundColor(kit.color(R.color.canvas));
+        backdrop = new LiquidBackdropView(this);
+        root.addView(backdrop, new FrameLayout.LayoutParams(-1, -1));
+
         FrameLayout stage = new FrameLayout(this);
-        root.addView(stage);
+        root.addView(stage, new FrameLayout.LayoutParams(-1, -1));
         for (int i = 0; i < PAGES.length; i++) {
             LinearLayout body = kit.column();
             int side = kit.px(R.dimen.page_margin);
-            body.setPadding(side, kit.dp(8), side, kit.px(R.dimen.scroll_tail));
+            body.setPadding(side, kit.dp(10), side, kit.px(R.dimen.scroll_tail));
             if (i == 0) buildOverview(body); else buildSection(body, i);
             ScrollView scroll = new ScrollView(this);
             scroll.setVerticalScrollBarEnabled(false);
             scroll.setOverScrollMode(View.OVER_SCROLL_NEVER);
+            scroll.setOnScrollChangeListener((v, sx, sy, osx, osy) -> {
+                backdrop.setScrollShift(sy);
+                if (tabBar != null) tabBar.markBlurDirty();
+            });
             scroll.addView(body);
             stage.addView(scroll);
             pages.add(scroll);
         }
-        View bar = buildTabBar();
-        FrameLayout.LayoutParams p = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM);
-        int halo = kit.dp(6);
-        p.leftMargin = p.rightMargin = kit.px(R.dimen.tab_bar_side) - halo;
-        root.addView(bar, p);
+
+        LinearLayout dockRow = buildSplitDock(stage);
+        FrameLayout.LayoutParams dp = new FrameLayout.LayoutParams(-1, kit.px(R.dimen.tab_bar_height), Gravity.BOTTOM);
+        dp.leftMargin = dp.rightMargin = kit.px(R.dimen.tab_bar_side);
+        root.addView(dockRow, dp);
         setContentView(root);
-        layOutEdges(root, stage, bar, p, halo);
+        layOutEdges(root, stage, dockRow, dp);
 
         boolean draft = state != null && state.containsKey("draft");
-        modelField.setText(draft ? state.getString("model", "") : savedModel);
-        select(draft ? state.getInt("draft") : saved == null ? RECOMMENDED : bits(saved));
-        ready = true;
+        modelField.setText(draft ? state.getString("model", "") : ui.savedModel);
+        select(draft ? state.getInt("draft") : ui.saved == null ? RECOMMENDED : bits(ui.saved));
+        ui.ready = true;
         open(state == null ? 0 : state.getInt("tab"));
         refresh();
     }
 
-    /** 画布铺到状态栏和手势条下面；键盘弹出时收起标签栏，让输入框留在可见区域。 */
+    @Override
+    protected void onDestroy() {
+        Process proc = activeProc;
+        if (proc != null && proc.isAlive()) proc.destroyForcibly();
+        executor.shutdownNow();
+        super.onDestroy();
+    }
+
     @SuppressWarnings("deprecation")
-    private void layOutEdges(View root, View stage, View bar, FrameLayout.LayoutParams barParams, int halo) {
+    private void layOutEdges(View root, View stage, View dock, FrameLayout.LayoutParams dockParams) {
         root.setSystemUiVisibility(View.SYSTEM_UI_FLAG_LAYOUT_STABLE
                 | View.SYSTEM_UI_FLAG_LAYOUT_FULLSCREEN | View.SYSTEM_UI_FLAG_LAYOUT_HIDE_NAVIGATION);
         root.setOnApplyWindowInsetsListener((v, insets) -> {
             int top = insets.getSystemWindowInsetTop(), bottom = insets.getSystemWindowInsetBottom();
             boolean typing = bottom > kit.dp(120);
             stage.setPadding(0, top, 0, typing ? bottom : 0);
-            bar.setVisibility(typing ? View.GONE : View.VISIBLE);
-            barParams.bottomMargin = Math.max(kit.px(R.dimen.tab_bar_bottom), bottom + kit.dp(8)) - halo;
-            bar.setLayoutParams(barParams);
+            dock.setVisibility(typing ? View.GONE : View.VISIBLE);
+            dockParams.bottomMargin = Math.max(kit.px(R.dimen.tab_bar_bottom), bottom + kit.dp(8));
+            dock.setLayoutParams(dockParams);
             return insets.consumeSystemWindowInsets();
         });
     }
 
-    private LinearLayout header(LinearLayout body, String kicker, String title, View... trailing) {
+    private void addHeader(LinearLayout body, int page) {
         LinearLayout head = kit.row();
-        head.setGravity(Gravity.BOTTOM);
+        head.setMinimumHeight(kit.dp(50));
         int inset = kit.px(R.dimen.header_inset);
         head.setPadding(inset, 0, inset, 0);
+
         LinearLayout names = kit.column();
-        names.addView(kit.label(kicker, R.color.text_2), Kit.fill(0));
-        names.addView(kit.title(title, R.dimen.type_screen_title, R.color.text_1), Kit.fill(kit.dp(5)));
-        head.addView(names, new LinearLayout.LayoutParams(0, -2, 1));
-        LinearLayout end = kit.column();
-        end.setGravity(Gravity.END);
-        end.setPadding(kit.dp(8), 0, 0, kit.dp(4));
-        for (int i = 0; i < trailing.length; i++) {
-            LinearLayout.LayoutParams p = Kit.wrap(0);
-            p.topMargin = i == 0 ? 0 : kit.dp(5);
-            if (trailing[i] instanceof TextView) ((TextView) trailing[i]).setGravity(Gravity.END);
-            end.addView(trailing[i], p);
-        }
-        head.addView(end);
+        names.addView(kit.title(PAGE_TITLES[page], R.dimen.type_screen_title, R.color.text_1));
+        TextView sub = kit.prose(page == 0
+                ? Build.DEVICE + " · 相机 " + cameraVersion() + " · V" + versionName()
+                : "", R.color.text_2);
+        sub.setTextSize(TypedValue.COMPLEX_UNIT_DIP, 11.5f);
+        names.addView(sub, Kit.fill(kit.dp(3)));
+        pageSubs[page] = sub;
+        head.addView(names, new LinearLayout.LayoutParams(0, -2, 1f));
+
+        TextView st = kit.label("● 已就绪", R.color.signal_emerald);
+        statusTexts[page] = st;
+        head.addView(kit.statusPill(st), Kit.wrap(kit.dp(8)));
         body.addView(head, Kit.fill(0));
-        return head;
-    }
-
-    private void addTile(LinearLayout body, View tile) {
-        body.addView(tile, Kit.fill(kit.px(R.dimen.tile_gap)));
-    }
-
-    private void addSavePanel(LinearLayout body) {
-        SavePanel panel = new SavePanel();
-        panels.add(panel);
-        addTile(body, panel.build());
     }
 
     private void buildOverview(LinearLayout body) {
-        String kicker = "PD2509 · 相机 16.3.2.62";
-        if (sharedReady) {
-            header(body, kicker, PAGE_TITLES[0], kit.label("配置就绪", R.color.text_1),
-                    kit.label("V" + versionName(), R.color.text_2));
-        } else {
-            header(body, kicker, PAGE_TITLES[0], kit.alertCapsule("未接管"));
-        }
-        addTile(body, buildHero());
-        addSavePanel(body);
+        addHeader(body, 0);
 
-        LinearLayout presets = kit.row();
-        presets.addView(preset("推荐配置", RECOMMENDED), Kit.share(0, kit.px(R.dimen.plate_height)));
-        presets.addView(preset("全部开启", AVAILABLE),
-                Kit.share(kit.px(R.dimen.tile_gap), kit.px(R.dimen.plate_height)));
-        presets.addView(preset("全部关闭", 0),
-                Kit.share(kit.px(R.dimen.tile_gap), kit.px(R.dimen.plate_height)));
-        addTile(body, presets);
+        LinearLayout stage = kit.row();
+        stage.setBackground(kit.glassSurface(R.dimen.radius_wide));
+        stage.setMinimumHeight(kit.px(R.dimen.stage_height));
+        stage.setPadding(kit.dp(18), kit.dp(12), kit.dp(10), kit.dp(12));
 
-        LinearLayout check = kit.wideTile(R.color.tile);
-        checkResult = kit.label("未核对", R.color.text_1);
-        check.addView(kit.caption(kit.label("相机读取核对", R.color.text_2), checkResult), Kit.fill(0));
-        cameraValue = kit.value("—");
-        savedValue = kit.value("—");
-        check.addView(kit.leader(kit.label("相机", R.color.text_2), cameraValue), Kit.fill(kit.dp(6)));
-        check.addView(kit.leader(kit.label("已存", R.color.text_2), savedValue), Kit.fill(0));
-        check.addView(kit.chip("核对相机读取", v -> check()), Kit.fill(kit.dp(8)));
-        check.addView(kit.prose("仅保存无需 Root。重开和核对只在点击时调用 su，读取相机的 X300Fix 日志。",
-                R.color.text_2), Kit.fill(kit.dp(12)));
-        addTile(body, check);
-    }
+        LinearLayout left = kit.column();
+        left.addView(kit.label("4K 统一管线", R.color.accent_cyan));
 
-    private View buildHero() {
-        boolean compact = getResources().getConfiguration().screenWidthDp < 385;
-        int number = kit.px(compact ? R.dimen.type_hero_compact : R.dimen.type_hero);
-        int inset = kit.px(R.dimen.caption_inset);
+        LinearLayout metricRow = kit.row();
+        metricRow.setGravity(Gravity.BOTTOM);
+        metricCount = kit.text("7", R.dimen.type_metric, R.color.text_1, kit.heavy);
+        metricCount.setIncludeFontPadding(false);
+        metricRow.addView(metricCount);
+        TextView total = kit.text(" / " + Integer.bitCount(AVAILABLE), R.dimen.type_metric_sub, R.color.text_2, kit.medium);
+        total.setPadding(0, 0, 0, kit.dp(6));
+        metricRow.addView(total);
+        left.addView(metricRow, Kit.fill(kit.dp(6)));
 
-        FrameLayout hero = new FrameLayout(this);
-        hero.setBackground(kit.plate(R.color.tile, R.dimen.radius_wide));
-        hero.setClipChildren(false);
-        hero.setMinimumHeight(kit.px(compact ? R.dimen.hero_height_compact : R.dimen.hero_height));
+        metricMode = kit.label("推荐预设", R.color.accent_cyan);
+        left.addView(metricMode, Kit.fill(kit.dp(4)));
 
-        LinearLayout captions = kit.column();
-        captions.addView(kit.label("三机型融合", R.color.text_1));
-        captions.addView(kit.label("共 " + Integer.bitCount(AVAILABLE) + " 项", R.color.text_2), Kit.fill(kit.dp(6)));
-        heroMode = kit.label("", R.color.text_2);
-        captions.addView(heroMode, Kit.fill(kit.dp(6)));
-        FrameLayout.LayoutParams c = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.START);
-        c.leftMargin = c.topMargin = inset;
-        hero.addView(captions, c);
+        heroStrip = new StripView(kit, Integer.bitCount(AVAILABLE));
+        left.addView(heroStrip, Kit.fill(kit.dp(10)));
+        stage.addView(left, new LinearLayout.LayoutParams(0, -2, 1f));
 
-        dial = new DialView(kit, kit.px(compact ? R.dimen.object_size_compact : R.dimen.object_size),
-                Integer.bitCount(AVAILABLE));
-        FrameLayout.LayoutParams d = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);
-        d.rightMargin = d.topMargin = kit.px(R.dimen.object_inset);
-        hero.addView(dial, d);
+        dial = new DialView(kit, kit.px(R.dimen.object_size), Integer.bitCount(AVAILABLE));
+        stage.addView(dial, Kit.wrap(kit.dp(4)));
+        body.addView(stage, Kit.fill(kit.dp(12)));
 
-        heroNumber = new NumeralView(kit, number, "功能", "已启用");
-        FrameLayout.LayoutParams n = new FrameLayout.LayoutParams(-2, -2, Gravity.BOTTOM | Gravity.START);
-        n.leftMargin = n.bottomMargin = kit.px(R.dimen.tile_padding_wide);
-        hero.addView(heroNumber, n);
-        return hero;
-    }
-
-    private View preset(String name, int value) {
-        LinearLayout plate = kit.column();
-        plate.setBackground(kit.plate(R.color.tile, R.dimen.radius_tile));
-        plate.setPadding(kit.dp(13), kit.dp(14), kit.dp(8), kit.dp(14));
-        plate.addView(kit.smallLabel(name, R.color.text_2));
-        plate.addView(new View(this), new LinearLayout.LayoutParams(0, 0, 1));
-        NumeralView number = new NumeralView(kit, kit.px(R.dimen.type_plate), "功能", "开启");
-        number.set(Integer.bitCount(value));
-        plate.addView(number, Kit.wrap(0));
-        plate.addView(new View(this), new LinearLayout.LayoutParams(0, 0, 1));
-        TextView hint = kit.smallLabel("", R.color.text_3);
-        hint.setTag(value);
-        plate.addView(hint);
-        plateNumbers.add(number);
-        plateHints.add(hint);
-        plate.setContentDescription(name + "，" + Integer.bitCount(value) + " 项");
-        kit.pressable(plate, v -> {
-            // 全部关闭要做到相机里没有任何改动，所以水印机型也一起还原。
-            if (value == 0) modelField.setText("");
-            select(value);
+        presetSeg = new SegmentedGlassView(kit, PRESET_LABELS);
+        presetSeg.setOnSelectListener(idx -> {
+            int val = PRESET_VALUES[idx];
+            if (val == 0) modelField.setText("");
+            select(val);
         });
-        return plate;
+        LinearLayout.LayoutParams segLp = new LinearLayout.LayoutParams(-1, kit.px(R.dimen.segment_height));
+        segLp.topMargin = kit.px(R.dimen.tile_gap);
+        body.addView(presetSeg, segLp);
+
+        int gap = kit.px(R.dimen.tile_gap);
+        int bh = kit.px(R.dimen.bento_height);
+        LinearLayout r1 = kit.row();
+        r1.addView(bentoTile(1, R.drawable.glyph_pro, "专业影像", "V4 · 街拍 · 24P", v -> open(1)),
+                Kit.share(0, bh, 1f));
+        r1.addView(bentoTile(2, R.drawable.glyph_filter, "色彩滤镜", "4K LUT · 拍立得", v -> open(2)),
+                Kit.share(gap, bh, 1f));
+        body.addView(r1, Kit.fill(gap));
+
+        LinearLayout r2 = kit.row();
+        View wmCard = bentoTile(3, R.drawable.glyph_watermark, "相机水印", "", v -> open(3));
+        r2.addView(wmCard, Kit.share(0, bh, 1f));
+        r2.addView(syncBentoTile(), Kit.share(gap, bh, 1f));
+        body.addView(r2, Kit.fill(gap));
+
+        LinearLayout actions = kit.row();
+        actions.addView(kit.actionPill(R.drawable.glyph_restart, "保存并重开相机", true, v -> save(true)),
+                Kit.share(0, kit.px(R.dimen.action_height), 1.45f));
+        actions.addView(kit.actionPill(R.drawable.glyph_save, "仅保存", false, v -> save(false)),
+                Kit.share(gap, kit.px(R.dimen.action_height), 1f));
+        body.addView(actions, Kit.fill(kit.dp(14)));
+    }
+
+    private View bentoTile(int page, int glyphId, String name, String subtitle, View.OnClickListener click) {
+        LinearLayout card = kit.column();
+        card.setBackground(kit.glassSurface(R.dimen.radius_tile));
+        card.setPadding(kit.dp(14), kit.dp(12), kit.dp(14), kit.dp(12));
+
+        LinearLayout top = kit.row();
+        top.addView(kit.glyph(glyphId, R.color.accent_cyan, kit.dp(20)));
+        top.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
+        TextView cnt = kit.label("0/0", R.color.text_1);
+        bentoCounts[page] = cnt;
+        top.addView(cnt);
+        card.addView(top);
+
+        card.addView(new View(this), new LinearLayout.LayoutParams(1, 0, 1f));
+        card.addView(kit.title(name, R.dimen.type_bento_title, R.color.text_1));
+        TextView sub = kit.prose(subtitle, R.color.text_2);
+        if (page == 3) wmSub = sub;
+        card.addView(sub, Kit.fill(kit.dp(2)));
+        kit.pressable(card, click);
+        return card;
+    }
+
+    private View syncBentoTile() {
+        LinearLayout card = kit.column();
+        card.setBackground(kit.glassSurface(R.dimen.radius_tile));
+        card.setPadding(kit.dp(14), kit.dp(12), kit.dp(14), kit.dp(12));
+
+        LinearLayout top = kit.row();
+        top.addView(kit.glyph(R.drawable.glyph_save, R.color.accent_cyan, kit.dp(20)));
+        top.addView(new View(this), new LinearLayout.LayoutParams(0, 1, 1f));
+        syncStatus = kit.label("点按核对", R.color.text_2);
+        top.addView(syncStatus);
+        card.addView(top);
+
+        card.addView(new View(this), new LinearLayout.LayoutParams(1, 0, 1f));
+        card.addView(kit.title("读取核对", R.dimen.type_bento_title, R.color.text_1));
+        syncSub = kit.prose("默认推荐", R.color.text_2);
+        card.addView(syncSub, Kit.fill(kit.dp(2)));
+        kit.pressable(card, v -> check());
+        return card;
     }
 
     private void buildSection(LinearLayout body, int page) {
-        pageCounts[page] = kit.label("", R.color.text_1);
-        pageStates[page] = kit.label("", R.color.text_2);
-        header(body, "X300 相机增强 · " + TAB_NAMES[page], PAGE_TITLES[page], pageCounts[page], pageStates[page]);
-        strips[page] = new StripView(kit, PAGES[page].length);
-        addTile(body, strips[page]);
-        if (page == 3) addTile(body, buildModelTile());
-        for (Feature f : PAGES[page]) addTile(body, buildFeature(f));
-        addSavePanel(body);
+        addHeader(body, page);
+        if (page == 3) body.addView(buildModelCard(), Kit.fill(kit.dp(12)));
+
+        LinearLayout sheet = kit.column();
+        sheet.setBackground(kit.glassSurface(R.dimen.radius_wide));
+        sheet.setPadding(kit.dp(14), kit.dp(4), kit.dp(14), kit.dp(4));
+
+        Feature[] items = PAGES[page];
+        for (int i = 0; i < items.length; i++) {
+            if (i > 0) {
+                View sep = new View(this);
+                sep.setBackgroundColor(kit.color(R.color.divider));
+                LinearLayout.LayoutParams sp = new LinearLayout.LayoutParams(-1, kit.px(R.dimen.hairline));
+                sp.leftMargin = kit.px(R.dimen.badge_size) + kit.dp(12);
+                sheet.addView(sep, sp);
+            }
+            sheet.addView(buildFeatureRow(items[i]));
+        }
+        body.addView(sheet, Kit.fill(kit.dp(12)));
     }
 
-    private View buildFeature(Feature f) {
-        LinearLayout tile = kit.wideTile(R.color.tile);
-        tile.setPadding(tile.getPaddingLeft(), tile.getPaddingTop(), tile.getPaddingRight(), kit.dp(8));
+    private View buildFeatureRow(Feature f) {
+        LinearLayout row = kit.row();
+        row.setMinimumHeight(kit.px(R.dimen.row_height));
+        row.setPadding(0, kit.dp(10), 0, kit.dp(10));
+
+        row.addView(kit.badge(f.badge));
+        LinearLayout mid = kit.column();
+        mid.addView(kit.title(f.title, R.dimen.type_row_title, R.color.text_1));
+        mid.addView(kit.prose(f.subtitle, R.color.text_2), Kit.fill(kit.dp(2)));
+        LinearLayout.LayoutParams mp = new LinearLayout.LayoutParams(0, -2, 1f);
+        mp.leftMargin = kit.dp(12);
+        row.addView(mid, mp);
+
         ToggleView toggle = new ToggleView(kit);
         toggle.setContentDescription(f.title);
-        LinearLayout head = kit.row();
-        head.addView(kit.title(f.title, R.dimen.type_row_title, R.color.text_1),
-                new LinearLayout.LayoutParams(0, -2, 1));
-        head.addView(toggle, Kit.wrap(kit.dp(10)));
-        tile.addView(head, Kit.fill(0));
-        tile.addView(kit.prose(f.detail, R.color.text_2), Kit.fill(kit.dp(8)));
-        tile.addView(kit.leader(kit.label(f.source.toUpperCase(java.util.Locale.ROOT), R.color.text_2),
-                kit.value(f.amount)), Kit.fill(kit.dp(6)));
+        row.addView(toggle, Kit.wrap(kit.dp(10)));
         switches.put(f.bit, toggle);
         toggle.setOnCheckedChangeListener((button, on) -> refresh());
-        kit.pressable(tile, v -> toggle.toggle());
-        return tile;
+        kit.pressable(row, v -> toggle.toggle());
+        return row;
     }
 
-    private View buildModelTile() {
-        LinearLayout tile = kit.wideTile(R.color.tile);
-        modelLength = kit.label("", R.color.text_2);
-        tile.addView(kit.caption(kit.label("水印机型", R.color.text_1), modelLength), Kit.fill(0));
+    private View buildModelCard() {
+        LinearLayout card = kit.column();
+        card.setBackground(kit.glassSurface(R.dimen.radius_wide));
+        card.setPadding(kit.dp(14), kit.dp(12), kit.dp(14), kit.dp(12));
+
+        LinearLayout cap = kit.row();
+        cap.addView(kit.label("水印机型", R.color.text_1), new LinearLayout.LayoutParams(0, -2, 1f));
+        modelValue = kit.label("", R.color.accent_cyan);
+        cap.addView(modelValue);
+        card.addView(cap);
 
         modelField = new EditText(this);
-        modelField.setTypeface(kit.title("", R.dimen.type_field, R.color.text_1).getTypeface());
+        modelField.setTypeface(kit.bold);
         modelField.setTextSize(TypedValue.COMPLEX_UNIT_PX, getResources().getDimension(R.dimen.type_field));
         modelField.setTextColor(kit.color(R.color.text_1));
         modelField.setHintTextColor(kit.color(R.color.text_3));
@@ -372,51 +401,37 @@ public final class MainActivity extends Activity {
         modelField.setFilters(new InputFilter[]{new InputFilter.LengthFilter(MODEL_MAX)});
         modelField.setPadding(kit.dp(14), 0, kit.dp(14), 0);
         modelField.setMinHeight(kit.px(R.dimen.field_height));
-        modelField.setBackground(fieldPlate(false));
-        modelField.setOnFocusChangeListener((v, on) -> v.setBackground(fieldPlate(on)));
+        modelField.setBackground(kit.glassField(false));
+        modelField.setOnFocusChangeListener((v, on) -> v.setBackground(kit.glassField(on)));
         modelField.setOnEditorActionListener((v, action, event) -> {
             doneTyping();
             return false;
         });
         modelField.addTextChangedListener(new TextWatcher() {
-            @Override
-            public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
-            @Override
-            public void onTextChanged(CharSequence s, int start, int before, int count) {}
-            @Override
-            public void afterTextChanged(Editable s) {
-                refresh();
-            }
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {}
+            @Override public void afterTextChanged(Editable s) { refresh(); }
         });
-        // 让焦点先落在这里，打开页面时不会自动弹键盘。
-        tile.setFocusableInTouchMode(true);
-        tile.addView(modelField, Kit.fill(kit.dp(10)));
+        card.setFocusableInTouchMode(true);
+        card.addView(modelField, Kit.fill(kit.dp(10)));
 
-        LinearLayout line = null;
+        HorizontalScrollView scroll = new HorizontalScrollView(this);
+        scroll.setHorizontalScrollBarEnabled(false);
+        LinearLayout chips = kit.row();
         for (int i = 0; i < MODELS.length; i++) {
             final String model = MODELS[i][1];
-            if (i % 3 == 0) {
-                line = kit.row();
-                tile.addView(line, Kit.fill(kit.dp(8)));
-            }
             TextView chip = kit.chip(MODELS[i][0], v -> {
                 modelField.setText(model);
                 doneTyping();
             });
             modelChips.add(chip);
-            line.addView(chip, Kit.share(i % 3 == 0 ? 0 : kit.dp(8), kit.px(R.dimen.chip_height)));
+            LinearLayout.LayoutParams cp = Kit.wrap(i == 0 ? 0 : kit.dp(8));
+            cp.height = kit.px(R.dimen.chip_height);
+            chips.addView(chip, cp);
         }
-        modelValue = kit.value("");
-        tile.addView(kit.leader(kit.label("水印显示", R.color.text_2), modelValue), Kit.fill(kit.dp(8)));
-        tile.addView(kit.prose("照片水印的品牌标是图片，固定为 vivo，只能改后面的机型；电影边框按输入原样显示。不改 EXIF 和系统机型。", R.color.text_2),
-                Kit.fill(kit.dp(4)));
-        return tile;
-    }
-
-    private GradientDrawable fieldPlate(boolean focused) {
-        GradientDrawable d = kit.plate(R.color.raised, R.dimen.radius_field);
-        if (focused) d.setStroke(kit.px(R.dimen.field_outline), kit.color(R.color.inverse));
-        return d;
+        scroll.addView(chips);
+        card.addView(scroll, Kit.fill(kit.dp(10)));
+        return card;
     }
 
     private void doneTyping() {
@@ -425,59 +440,79 @@ public final class MainActivity extends Activity {
                 .hideSoftInputFromWindow(modelField.getWindowToken(), 0);
     }
 
-    private View buildTabBar() {
-        LinearLayout bar = kit.row();
-        bar.setBackground(kit.plate(R.color.tile, R.dimen.radius_full));
-        bar.setPadding(kit.dp(6), kit.dp(6), kit.dp(6), kit.dp(6));
+    private LinearLayout buildSplitDock(View stage) {
+        LinearLayout row = kit.row();
+        tabBar = new FrostedBarLayout(kit, TAB_NAMES.length);
+        tabBar.bindBlurSources(backdrop, stage);
+        LinearLayout inner = kit.row();
+        int pad = kit.dp(4);
+        inner.setPadding(pad, pad, pad, pad);
         for (int i = 0; i < TAB_NAMES.length; i++) {
             final int index = i;
             LinearLayout item = kit.column();
             item.setGravity(Gravity.CENTER);
             item.addView(kit.glyph(TAB_GLYPHS[i], R.color.text_1, kit.px(R.dimen.tab_glyph)));
-            TextView name = kit.title(TAB_NAMES[i], R.dimen.type_tab, R.color.text_1);
-            LinearLayout.LayoutParams p = Kit.wrap(0);
-            p.topMargin = kit.dp(3);
-            item.addView(name, p);
+            TextView name = kit.text(TAB_NAMES[i], R.dimen.type_tab, R.color.text_1, kit.bold);
+            LinearLayout.LayoutParams lp = Kit.wrap(0);
+            lp.topMargin = kit.dp(3);
+            item.addView(name, lp);
             item.setContentDescription(TAB_NAMES[i]);
             kit.pressable(item, v -> open(index));
-            bar.addView(item, new LinearLayout.LayoutParams(0, -1, 1));
+            inner.addView(item, new LinearLayout.LayoutParams(0, -1, 1f));
             tabs.add(item);
         }
-        // 外圈一道画布色，内容滑到下面时标签栏仍与同色面板分得开。
-        FrameLayout halo = new FrameLayout(this);
-        halo.setBackground(kit.plate(R.color.canvas, R.dimen.radius_full));
-        int pad = kit.dp(6);
-        halo.setPadding(pad, pad, pad, pad);
-        halo.addView(bar, new FrameLayout.LayoutParams(-1, kit.px(R.dimen.tab_bar_height)));
-        return halo;
+        tabBar.addView(inner, new FrameLayout.LayoutParams(-1, -1));
+        int h = kit.px(R.dimen.tab_bar_height);
+        row.addView(tabBar, new LinearLayout.LayoutParams(0, h, 1f));
+
+        applyOrb = new FrameLayout(this);
+        applyOrb.setBackground(kit.glassSurface(R.dimen.radius_full));
+        applyOrb.addView(kit.glyph(R.drawable.glyph_restart, R.color.text_1, kit.dp(22)),
+                new FrameLayout.LayoutParams(kit.dp(22), kit.dp(22), Gravity.CENTER));
+        applyOrb.setContentDescription("保存并重开相机");
+        kit.pressable(applyOrb, v -> save(true));
+        LinearLayout.LayoutParams op = new LinearLayout.LayoutParams(h, h);
+        op.leftMargin = kit.dp(10);
+        row.addView(applyOrb, op);
+        return row;
     }
 
     private void open(int index) {
-        if (index != tab && modelField.hasFocus()) doneTyping();
-        tab = index;
+        if (index != ui.tab && modelField.hasFocus()) doneTyping();
+        boolean animate = ui.tab != index && ui.ready;
+        ui.tab = index;
         for (int i = 0; i < pages.size(); i++) {
             pages.get(i).setVisibility(i == index ? View.VISIBLE : View.GONE);
-            tabs.get(i).setBackground(i == index ? kit.plate(R.color.raised, R.dimen.radius_full) : null);
             tabs.get(i).setSelected(i == index);
+            tabs.get(i).setAlpha(i == index ? 1f : 0.68f);
         }
+        backdrop.setScrollShift(pages.get(index).getScrollY());
+        tabBar.selectTab(index, animate);
+        tabBar.markBlurDirty();
     }
 
     private String versionName() {
         try {
             return getPackageManager().getPackageInfo(getPackageName(), 0).versionName.replaceAll("-.*", "");
         } catch (Exception e) {
-            return "";
+            return "2.7.0";
         }
     }
 
-    /** 相机默认写进水印的机型名，与相机读同一个系统属性。 */
+    private String cameraVersion() {
+        try {
+            return getPackageManager().getPackageInfo(CAM, 0).versionName;
+        } catch (Exception e) {
+            return "未知";
+        }
+    }
+
     private static String phoneModel() {
         try {
             Object name = Class.forName("android.os.SystemProperties").getMethod("get", String.class)
                     .invoke(null, "ro.vivo.market.name");
             if (name instanceof String && !((String) name).isEmpty()) return (String) name;
-        } catch (Exception ignored) {
-        }
+        } catch (Exception ignored) {}
         return Build.MODEL;
     }
 
@@ -496,157 +531,169 @@ public final class MainActivity extends Activity {
     }
 
     private void select(int value) {
-        boolean was = ready;
-        ready = false;
+        boolean was = ui.ready;
+        ui.ready = false;
         for (Map.Entry<Integer, ToggleView> e : switches.entrySet()) {
             e.getValue().setChecked((value & e.getKey()) != 0);
         }
-        ready = was;
+        ui.ready = was;
         refresh();
     }
 
     private int changes(int b, String model) {
-        return Integer.bitCount(b ^ (saved == null ? 0 : bits(saved))) + (model.equals(savedModel) ? 0 : 1);
+        return Integer.bitCount(b ^ (ui.saved == null ? RECOMMENDED : bits(ui.saved)))
+                + (model.equals(ui.savedModel) ? 0 : 1);
     }
 
     private void refresh() {
-        if (!ready) return;
+        if (!ui.ready) return;
         int b = selection();
         String model = model();
         int count = Integer.bitCount(b);
         int changed = changes(b, model);
+        boolean dirty = ui.sharedReady && (ui.saved == null || changed > 0);
 
-        heroNumber.set(count);
+        metricCount.setText(String.valueOf(count));
         dial.set(count);
-        heroMode.setText(b == RECOMMENDED ? "推荐配置" : b == AVAILABLE ? "全部开启" : b == 0 ? "全部关闭" : "自定义");
-        for (int i = 0; i < plateHints.size(); i++) {
-            boolean on = (Integer) plateHints.get(i).getTag() == b;
-            plateHints.get(i).setText(on ? "使用中" : "点按使用");
-            plateHints.get(i).setTextColor(kit.color(on ? R.color.text_1 : R.color.text_3));
-            plateNumbers.get(i).dim(kit.color(on ? R.color.text_1 : R.color.text_2));
-        }
+        boolean[] allCells = new boolean[Integer.bitCount(AVAILABLE)];
+        int ci = 0;
         for (int p = 1; p < PAGES.length; p++) {
-            boolean[] cells = new boolean[PAGES[p].length];
             int on = 0;
-            for (int i = 0; i < cells.length; i++) {
-                cells[i] = (b & PAGES[p][i].bit) != 0;
-                if (cells[i]) on++;
+            for (Feature f : PAGES[p]) {
+                boolean checked = (b & f.bit) != 0;
+                if (checked) on++;
+                if (ci < allCells.length) allCells[ci++] = checked;
             }
-            strips[p].set(cells);
-            pageCounts[p].setText(on + " / " + cells.length + " 已开");
-            pageStates[p].setText(!sharedReady ? "未接管" : saved == null || changed > 0 ? "待保存" : "已保存");
+            bentoCounts[p].setText(on + "/" + PAGES[p].length);
+            pageSubs[p].setText("已启用 " + on + " / " + PAGES[p].length + " 项");
         }
+        heroStrip.set(allCells);
+
+        int presetIdx = b == RECOMMENDED ? 0 : b == AVAILABLE ? 1 : b == 0 ? 2 : -1;
+        presetSeg.setSelectedIndex(presetIdx, true);
+        metricMode.setText(presetIdx >= 0 ? PRESET_LABELS[presetIdx] : "自定义");
+
+        String shownModel = model.isEmpty() ? phoneModel() : ModelNameFix.shown(model);
+        wmSub.setText(model.isEmpty() ? "跟随 · " + phoneModel() : shownModel);
+        modelValue.setText(shownModel);
         for (int i = 0; i < MODELS.length; i++) kit.chipSelected(modelChips.get(i), MODELS[i][1].equals(model));
-        modelLength.setText(modelField.length() + " / " + MODEL_MAX);
-        modelValue.setText(model.isEmpty() ? phoneModel() : ModelNameFix.shown(model));
-        savedValue.setText(saved == null ? "—" : saved);
-        cameraValue.setText(cameraConfig == null ? "—" : cameraConfig);
 
-        if (busy) return;
-        if (!sharedReady) {
-            show("未接管", "请在 LSPosed 中启用模块并勾选「相机」，然后重开本应用。");
-        } else if (saved == null) {
-            show("待保存", "尚未写入配置，保存并重开相机后生效。");
-        } else if (changed > 0) {
-            show("待保存", "配置已修改，保存并重开相机后生效。");
+        if (ui.cameraHealth != null && !ui.cameraHealth.isEmpty()) {
+            syncSub.setText(ui.cameraHealth);
         } else {
-            show("已保存", "重开相机后生效。");
+            syncSub.setText(ui.cameraConfig != null ? ui.cameraConfig : ui.saved == null ? "默认推荐" : "已存配置");
         }
-        String note = saved == null ? count + " / " + switches.size() + " 项"
-                : changed > 0 ? changed + " 处改动" : count + " / " + switches.size() + " 项";
-        for (SavePanel panel : panels) panel.changes.setText(note);
+        if (applyOrb != null) {
+            applyOrb.setBackground(dirty ? kit.glassHighlight(R.dimen.radius_full) : kit.glassSurface(R.dimen.radius_full));
+        }
+        if (tabBar != null) tabBar.markBlurDirty();
+
+        if (ui.busy) return;
+        String expected = ui.saved == null ? "default:" + RECOMMENDED : ui.saved;
+        if (!ui.sharedReady) {
+            setStatus("! 未接管", R.color.signal_amber);
+        } else if (ui.cameraConfig != null && ui.cameraConfig.equals(expected) && changed == 0) {
+            setStatus("✓ 已同步", R.color.signal_emerald);
+        } else if (changed > 0) {
+            setStatus("● 待保存", R.color.accent_cyan);
+        } else {
+            setStatus("● 已就绪", R.color.signal_emerald);
+        }
     }
 
-    private void show(String title, String detail) {
-        for (SavePanel panel : panels) {
-            panel.title.setText(title);
-            panel.detail.setText(detail);
-            panel.keys.setAlpha(busy ? 0.5f : 1f);
+    private void setStatus(String label, int colorId) {
+        int c = kit.color(colorId);
+        for (TextView t : statusTexts) {
+            if (t == null) continue;
+            t.setText(label);
+            t.setTextColor(c);
         }
     }
 
-    private void message(String title, String detail) {
-        show(title, detail);
-        Toast.makeText(this, detail, Toast.LENGTH_LONG).show();
+    private void toast(String msg) {
+        Toast.makeText(this, msg, Toast.LENGTH_SHORT).show();
     }
 
     @Override
     protected void onSaveInstanceState(Bundle state) {
         state.putInt("draft", selection());
         state.putString("model", modelField.getText().toString());
-        state.putInt("tab", tab);
+        state.putInt("tab", ui.tab);
+        state.putString("cameraConfig", ui.cameraConfig);
+        state.putString("cameraHealth", ui.cameraHealth);
         super.onSaveInstanceState(state);
     }
 
     // ---- 动作 ----
 
     private void save(boolean restart) {
-        if (busy) return;
-        if (!sharedReady) {
-            message("未接管", "LSPosed 共享配置未接管，请在 LSPosed 启用模块后重开本应用。");
+        if (ui.busy) return;
+        if (!ui.sharedReady) {
+            toast("请在 LSPosed 中启用模块");
             return;
         }
         String next = pack(System.currentTimeMillis(), selection());
         String model = model();
         try {
             if (!prefs.edit().putString(KEY, next).putString(MODEL_KEY, model).commit()) {
-                message("保存失败", "请检查模块安装状态。");
+                toast("保存失败");
                 return;
             }
         } catch (Exception e) {
-            message("保存失败", "请检查 LSPosed 共享配置。");
+            toast("保存失败，请检查 LSPosed");
             return;
         }
-        saved = next;
-        savedModel = model;
-        cameraConfig = null;
-        checkResult.setText("未核对");
+        ui.saved = next;
+        ui.savedModel = model;
+        ui.cameraConfig = null;
+        ui.cameraHealth = null;
+        syncStatus.setText("待核对");
+        syncStatus.setTextColor(kit.color(R.color.text_2));
         refresh();
         if (!restart) {
-            message("已保存", "请强行停止原相机后重新打开。");
+            toast("已保存，重开相机生效");
             return;
         }
         runCommand(true);
     }
 
     private void check() {
-        if (busy) return;
-        if (saved == null || changes(selection(), model()) > 0) {
-            message("待保存", "请先保存当前配置，再核对相机读取。");
+        if (ui.busy) return;
+        if (changes(selection(), model()) > 0) {
+            toast("请先保存当前改动");
             return;
         }
         runCommand(false);
     }
 
-    /**
-     * 部分系统把全局日志级别设为只留错误，模块的 CONFIG 记录会被丢掉，所以先单独放开 X300Fix 这一个标签。
-     * 退出码 4 = 相机没在运行；5 = 刚放开日志，这次相机启动时的记录已经丢了；6 = 日志正常但没有记录。
-     */
     private static final String RESTART = "[ -n \"$(getprop log.tag.X300Fix)\" ] || setprop log.tag.X300Fix I; "
             + "am force-stop com.android.camera && ! pidof com.android.camera >/dev/null";
-    private static final String CHECK = "set -- $(pidof com.android.camera); [ $# -eq 1 ] || exit 4; "
-            + "r=$(logcat -b all -d --pid=$1 -s 'X300Fix:I' '*:S' | grep -F 'CONFIG ' | tail -n 1); "
-            + "if [ -n \"$r\" ]; then echo \"$r\"; exit 0; fi; "
+    private static final String CHECK = "set -- $(pidof com.android.camera); [ $# -ge 1 ] || exit 4; "
+            + "p=$1; out=$(logcat -b all -d --pid=$p -s 'X300Fix:I' '*:S'); "
+            + "r=$(printf '%s\\n' \"$out\" | grep -F 'CONFIG ' | tail -n 1); "
+            + "h=$(printf '%s\\n' \"$out\" | grep -F 'HEALTH ' | tail -n 1); "
+            + "if [ -n \"$r\" ]; then echo \"$r\"; [ -n \"$h\" ] && echo \"$h\"; exit 0; fi; "
             + "[ -n \"$(getprop log.tag.X300Fix)\" ] && exit 6; setprop log.tag.X300Fix I; exit 5";
 
     private void runCommand(final boolean restart) {
-        busy = true;
-        if (restart) show("正在重开", "已保存，正在重开相机…");
-        else show("正在核对", "正在核对相机读取的配置…");
-        final String expected = saved;
-        new Thread(() -> {
+        ui.busy = true;
+        setStatus(restart ? "重开中…" : "核对中…", R.color.accent_cyan);
+        final String expected = ui.saved == null ? "default:" + RECOMMENDED : ui.saved;
+        executor.execute(() -> {
             int code = -1;
-            String log = "";
+            String configLine = "", healthLine = "";
             Process proc = null;
             try {
                 proc = new ProcessBuilder("su", "-c", restart ? RESTART : CHECK).redirectErrorStream(true).start();
+                activeProc = proc;
                 if (proc.waitFor(10, TimeUnit.SECONDS)) {
                     code = proc.exitValue();
                     if (code == 0 && !restart) {
                         try (BufferedReader reader = new BufferedReader(new InputStreamReader(proc.getInputStream()))) {
                             String line;
                             while ((line = reader.readLine()) != null) {
-                                if (line.contains("CONFIG ")) log = line;
+                                if (line.contains("CONFIG ")) configLine = line;
+                                else if (line.contains("HEALTH ")) healthLine = line;
                             }
                         }
                     }
@@ -654,52 +701,78 @@ public final class MainActivity extends Activity {
             } catch (Exception ignored) {
             } finally {
                 if (proc != null && proc.isAlive()) proc.destroyForcibly();
+                if (activeProc == proc) activeProc = null;
             }
             final int result = code;
-            final String record = log;
+            final String record = configLine;
+            final String health = healthLine;
             runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed()) return;
-                busy = false;
-                if (restart) finishRestart(result == 0); else finishCheck(result, record, expected);
+                ui.busy = false;
+                if (restart) finishRestart(result == 0); else finishCheck(result, record, health, expected);
             });
-        }, "x300-user-action").start();
+        });
     }
 
     private void finishRestart(boolean stopped) {
+        refresh();
         if (!stopped) {
-            message("已保存", "请手动强行停止相机后重新打开。");
+            toast("已保存，请授权 Root 或手动重开相机");
             return;
         }
         try {
             Intent i = getPackageManager().getLaunchIntentForPackage(CAM);
             if (i == null) i = new Intent(MediaStore.INTENT_ACTION_STILL_IMAGE_CAMERA).setPackage(CAM);
-            show("已保存", "相机启动后，可返回总览核对读取状态。");
             startActivity(i);
         } catch (Exception e) {
-            message("已保存", "请手动打开原相机。");
+            toast("请手动打开原相机");
         }
     }
 
-    private void finishCheck(int code, String record, String expected) {
-        checkResult.setText("未读到");
+    private static String summarizeHealth(String raw) {
+        if (raw == null || raw.isEmpty()) return null;
+        int idx = raw.indexOf("HEALTH ");
+        if (idx < 0) return null;
+        String body = raw.substring(idx + 7).trim();
+        StringBuilder sb = new StringBuilder();
+        for (String tok : body.split("\\s+")) {
+            if (tok.startsWith("tierB=") || tok.startsWith("wm=") || tok.startsWith("look=")) {
+                if (sb.length() > 0) sb.append(" · ");
+                sb.append(tok.replace("tierB=", "B").replace("wm=", "WM").replace("look=", "LUT"));
+            }
+        }
+        return sb.length() > 0 ? sb.toString() : null;
+    }
+
+    private void finishCheck(int code, String record, String health, String expected) {
         if (code == 5) {
-            message("需要重开", "系统屏蔽了模块日志，现已放开。请重开相机后再核对一次。");
+            syncStatus.setText("需重开");
+            syncStatus.setTextColor(kit.color(R.color.signal_amber));
+            toast("已放开日志，请重开相机再核对");
+            refresh();
             return;
         }
         if (code != 0 && code != 6) {
-            message("未读到日志", "请先打开相机，并检查 Root 授权。");
+            syncStatus.setText("未读取");
+            syncStatus.setTextColor(kit.color(R.color.signal_amber));
+            toast("请先打开相机并确认 Root 授权");
+            refresh();
             return;
         }
-        Matcher m = Pattern.compile("CONFIG (" + VALUE_PATTERN + ") source=LSPosed").matcher(record);
+        Matcher m = Pattern.compile("CONFIG (default:[0-9]+|" + VALUE_PATTERN + ") source=LSPosed").matcher(record);
         if (!m.find()) {
-            message("没有记录", "当前相机没有配置记录，请检查 LSPosed 作用域或重开相机。");
+            syncStatus.setText("无记录");
+            syncStatus.setTextColor(kit.color(R.color.signal_amber));
+            toast("未找到相机配置日志");
+            refresh();
             return;
         }
-        cameraConfig = m.group(1);
-        boolean matched = cameraConfig.equals(expected);
-        cameraValue.setText(cameraConfig);
-        checkResult.setText(matched ? "✓ 一致" : "× 不一致");
-        if (matched) show("已生效", "✓ 相机已成功读取当前配置。");
-        else show("仍是旧配置", "× 相机仍在使用旧配置，请重开相机。");
+        ui.cameraConfig = m.group(1);
+        ui.cameraHealth = summarizeHealth(health);
+        boolean matched = ui.cameraConfig.equals(expected);
+        syncStatus.setText(matched ? "✓ 一致" : "× 旧配置");
+        syncStatus.setTextColor(kit.color(matched ? R.color.signal_emerald : R.color.signal_amber));
+        toast(matched ? "相机已读取最新配置" : "请重开相机生效");
+        refresh();
     }
 }

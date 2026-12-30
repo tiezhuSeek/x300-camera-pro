@@ -9,18 +9,14 @@ import java.util.Arrays;
 import java.util.List;
 
 /**
- * Film Style 需要两个机型开关在界面和设置里为 true，但 X300 的 HAL 只认原厂的调色路径。
- * 这里按线程、按方法临时"藏起"强制值：进入相机管线方法时，被藏的开关返回 X300 原值。
+ * 电影风格与多风格视频需要两个机型开关在界面和设置里为 true，但 X300 HAL 不走 X500 的共享内存调色路径。
+ * 这里按线程、按方法临时隐藏强制值，使管线方法读回原厂返回值。
  */
 final class StockRoute {
     /** isSupportVideoMultiStyle */
     static final int VIDEO_STYLE = 1;
     /** isSupportMultiStyleMergeFilm */
     static final int MERGE_FILM = 2;
-    /** 正在运行设置规则：规则写入设置时要恢复强制值，否则界面会收到错误的机型开关。 */
-    static final int RULE = 4;
-    /** 这一轮设置规则从头到尾都按原厂走；规则写入设置、由此再触发别的规则时仍然有效。 */
-    static final int WHOLE_RUN = 8;
 
     private static final class State {
         int hidden;
@@ -51,15 +47,8 @@ final class StockRoute {
         s.hidden |= flags;
     }
 
-    /** 恢复强制值，直到对应的 leave()。 */
+    /** 临时恢复强制值，直到对应的 leave()。 */
     static void suspend() {
-        State s = state();
-        s.saved.push(s.hidden);
-        s.hidden &= WHOLE_RUN;
-    }
-
-    /** 完全离开原厂路径，直到对应的 leave()。 */
-    static void outside() {
         State s = state();
         s.saved.push(s.hidden);
         s.hidden = 0;
@@ -69,9 +58,12 @@ final class StockRoute {
         State s = STATE.get();
         if (s == null || s.saved.isEmpty()) return;
         s.hidden = s.saved.pop();
+        if (s.saved.isEmpty() && s.hidden == 0) {
+            STATE.remove();
+        }
     }
 
-    /** 让 cls 中这些名字的方法运行在原厂路径里，返回命中的方法数。 */
+    /** 让 cls 中指定方法运行在原厂路径里，返回命中的方法数。 */
     static int wrap(ClassLoader cl, String cls, final int flags, String... names) {
         int hits = 0;
         try {
@@ -91,9 +83,9 @@ final class StockRoute {
                 hits++;
             }
         } catch (Throwable t) {
-            Log.w("X300Fix", "film: stock route skipped for " + cls + ": " + t);
+            Log.w(Cam.TAG, "stock route skipped for " + cls + ": " + t);
         }
-        if (hits < names.length) Log.w("X300Fix", "film: stock route " + cls + " " + hits + "/" + names.length);
+        if (hits < names.length) Log.w(Cam.TAG, "stock route " + cls + " " + hits + "/" + names.length);
         return hits;
     }
 }

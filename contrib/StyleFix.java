@@ -8,21 +8,17 @@ import de.robv.android.xposed.XposedBridge;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collections;
-import java.util.HashMap;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 import org.json.JSONObject;
 
-/** PD2509 / VivoCamera 16.3.2.62. Adds S60 Polaroid 4-film styles + S60 portrait filters + Ultra scenery style. */
+/** S60 拍立得四色与人像风格（动态挂当前机型 FeatureConfig，已移除重复「自然」与风光冗余项）。 */
 public final class StyleFix {
-    private static final String TAG = "X300Fix";
-    private static final String CAM = "com.android.camera.";
-    private static final String CFG = CAM + "featureconfig.FeatureConfig_meat_PD2509";
-
     private static final String[] PORTRAIT_REAR = {
-        // S60 拍立得 4 款胶片滤镜 (生动/冷胶/拾遗/暖阳)
+        // S60 拍立得 4 款胶片滤镜（生动/冷胶/拾遗/暖阳）
         "new_texture_for_polaroid_fs_v4",
         "new_texture_for_polaroid_fs_v40",
         "new_texture_for_polaroid_fr",
@@ -35,9 +31,7 @@ public final class StyleFix {
         "ricoh_gr_green",
         "french_impression",
         "ccd_vintage_rear",
-        "back_low_light_portrait",
-        // X300 Ultra 缺失
-        "stylecolor_new_zeiss_nature"
+        "back_low_light_portrait"
     };
 
     private static final String[] PORTRAIT_FRONT = {
@@ -51,15 +45,10 @@ public final class StyleFix {
         "hanabi_filter",
         "ricoh_gr_green",
         "ccd_vintage_front",
-        "front_low_light_portrait",
-        "stylecolor_new_zeiss_nature"
+        "front_low_light_portrait"
     };
 
-    private static final String[] SCENERY_REAR = {
-        "stylecolor_new_zeiss_nature"
-    };
-
-    private static final Map<String, Boolean> validCache = new HashMap<>();
+    private static final Map<String, Boolean> validCache = new ConcurrentHashMap<>();
     private static final Set<String> loggedModes = Collections.synchronizedSet(new HashSet<>());
     private static boolean installed;
 
@@ -79,8 +68,7 @@ public final class StyleFix {
                     if (checkChildren) {
                         String jsonStr = a.getString(2).trim();
                         if (jsonStr.startsWith("{")) {
-                            JSONObject obj = new JSONObject(jsonStr);
-                            String children = obj.optString("childStyle", "");
+                            String children = new JSONObject(jsonStr).optString("childStyle", "");
                             if (!children.isEmpty()) {
                                 for (String ch : children.split(",")) {
                                     String cid = ch.trim();
@@ -96,79 +84,62 @@ public final class StyleFix {
             } finally {
                 a.recycle();
             }
-        } catch (Throwable e) {
-            Log.i(TAG, "style skip invalid " + id + ": " + e.getClass().getSimpleName());
+        } catch (Throwable ignored) {
             ok = false;
         }
         validCache.put(cacheKey, ok);
         return ok;
     }
 
-    private static Context getAppContext(ClassLoader cl) {
-        try {
-            Class<?> ac = Class.forName(CAM + "globalclass.AndroidContext", false, cl);
-            Object inst = ac.getMethod("instance").invoke(null);
-            return (Context) ac.getMethod("get").invoke(inst);
-        } catch (Throwable t) {
-            return null;
-        }
-    }
-
     public static synchronized void install(final ClassLoader cl, boolean enabled) {
         if (installed || !enabled) return;
+        final Object cfg = Cam.featureConfig(cl);
+        if (cfg == null) return;
         try {
-            final Class<?> arrays = Class.forName(CAM + "additionnew.R$array", false, cl);
-            Method m = Class.forName(CFG, false, cl).getDeclaredMethod(
-                    "getStyleVersion", String.class, boolean.class, String.class, Object[].class);
+            final Class<?> arrays = Class.forName(Cam.PKG + "additionnew.R$array", false, cl);
+            Method m = Cam.findMethod(cfg.getClass(), "getStyleVersion",
+                    String.class, boolean.class, String.class, Object[].class);
             XposedBridge.hookMethod(m, new XC_MethodHook() {
                 @Override
                 @SuppressWarnings("unchecked")
                 protected void afterHookedMethod(MethodHookParam p) {
-                    if (p.hasThrowable() || !(p.getResult() instanceof ArrayList)) return;
+                    if (p.hasThrowable() || p.thisObject != cfg || !(p.getResult() instanceof ArrayList)) return;
                     String mode = (String) p.args[0];
-                    boolean isFront = Boolean.TRUE.equals(p.args[1]);
+                    if (!"portrait".equals(mode)) return;
                     Object[] extra = (Object[]) p.args[3];
-                    if ("portrait".equals(mode) && extra != null && extra.length > 0
-                            && extra[0] instanceof Integer && ((Integer) extra[0]) == 5) {
-                        return; // high-res portrait list
-                    }
-                    if ("scenery".equals(mode) && extra != null && extra.length > 0
-                            && extra[0] instanceof Integer && ((Integer) extra[0]) == 4) {
-                        return; // remosaic scenery list
-                    }
-                    String[] candidates;
-                    if ("portrait".equals(mode)) {
-                        candidates = isFront ? PORTRAIT_FRONT : PORTRAIT_REAR;
-                    } else if ("scenery".equals(mode) && !isFront) {
-                        candidates = SCENERY_REAR;
-                    } else {
+                    if (extra != null && extra.length > 0 && extra[0] instanceof Integer && ((Integer) extra[0]) == 5) {
                         return;
                     }
-                    Context ctx = getAppContext(cl);
+                    boolean isFront = Boolean.TRUE.equals(p.args[1]);
+                    Context ctx = Cam.appContext(cl);
                     if (ctx == null) return;
+
                     List<String> orig = (List<String>) p.getResult();
                     ArrayList<String> out = new ArrayList<>(orig);
-                    List<String> added = new ArrayList<>();
+                    out.remove("stylecolor_new_zeiss_nature");
+                    String[] candidates = isFront ? PORTRAIT_FRONT : PORTRAIT_REAR;
                     for (String id : candidates) {
                         if (!out.contains(id) && checkArray(ctx, arrays, id, true)) {
                             out.add(id);
-                            added.add(id);
                         }
                     }
-                    if (!added.isEmpty()) {
-                        p.setResult(out);
-                        String logKey = mode + ":" + isFront + ":" + orig.size() + "->" + out.size();
+                    List<String> deduped = Cam.dedupByTitle(ctx, arrays, "cfg_style_", out);
+                    if (!deduped.equals(orig)) {
+                        ArrayList<String> result = new ArrayList<>(deduped);
+                        p.setResult(result);
+                        String logKey = (isFront ? "front:" : "rear:") + orig.size() + "->" + result.size();
                         if (loggedModes.add(logKey)) {
-                            Log.i(TAG, "style mode=" + mode + " front=" + isFront
-                                    + " " + orig.size() + "->" + out.size() + " added=" + added);
+                            Trace.i("style portrait " + logKey);
                         }
                     }
                 }
             });
             installed = true;
-            Log.i(TAG, "style hooks installed (S60 Polaroid + S60 Portrait + Ultra Scenery)");
+            HealthReport.put("style", "ok");
+            Trace.i("style ready (S60 Polaroid + portrait, dedup)");
         } catch (Throwable t) {
-            Log.w(TAG, "style install failed: " + t);
+            HealthReport.put("style", "err");
+            Log.w(Cam.TAG, "style install failed: " + t);
         }
     }
 }

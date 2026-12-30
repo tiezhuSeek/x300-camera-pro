@@ -3,51 +3,41 @@ package io.github.z905888415_beep.x300camerapro;
 import android.content.Context;
 import android.content.res.TypedArray;
 import android.util.Log;
-import android.view.ViewGroup;
 import de.robv.android.xposed.XC_MethodHook;
 import de.robv.android.xposed.XposedBridge;
 import java.io.InputStream;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
-import java.util.Arrays;
+import java.util.Collections;
+import java.util.LinkedHashMap;
 import java.util.List;
-import org.json.JSONObject;
+import java.util.Map;
 
-/** PD2509 16.3.2.62. Extend rear Video / Movie Portrait MovieLutDao requests with all 22 local movielut PNGs. */
+/**
+ * 统一录像模式（"video"）LUT 列表与颜色表映射：
+ * - 所有 29 款非鲜明录像滤镜（含原厂 8 款 + 去重后的 Ultra/胶片/复古 LUT）统一交由 App GL 管线上色，解除 1080p30 限制。
+ * - 修复「自然」等在 movielut/ 下高光压灰或红通道反转的问题，改用 newfilter/ 满量程单调 PNG。
+ * - 移除重复的 stylecolor_new_zeiss_nature，并按显示标题运行时去重。
+ * - 不再向电影人像（movie_effect）注入无效 LUT。
+ */
 public final class VideoStyleFix {
-    private static final String CAM = "com.android.camera.";
     private static final String KEY = "pref_camera_movie_lut_key";
-    private static final String TAG = "X300Fix";
-    private static final ThreadLocal<String> SCOPE = new ThreadLocal<>();
+    private static final ThreadLocal<Boolean> IN_VIDEO_REAR = new ThreadLocal<>();
 
-    // {id, exact movieValue, base PNG in assets/movielut/, skin PNG in assets/movielut/}
-    private static final String[][] STYLES = {
-        {"5207", "402", "new_movie_lut_5207", "new_movie_lut_5207"},
-        {"5219", "401", "new_movie_lut_5219", "new_movie_lut_5219"},
-        {"stylecolor_new_zeiss_nature", "197", "new_movie_lut_new_zeiss_nature", "new_movie_lut_new_zeiss_nature_skin"},
-        {"stylecolor_zeiss_nature", "195", "new_filter_zeiss_nature", "new_filter_zeiss_nature"},
-        {"stylecolor_film", "194", "new_filter_stylecolor_film", "new_filter_stylecolor_film"},
-        {"stylecolor_black_and_white", "193", "new_filter_black_and_white", "new_filter_black_and_white"},
-        {"classicmovie", "159", "new_filter_classicmovie", "new_filter_classicmovie_skin"},
-        {"ricoh_gr", "198", "new_filter_ricoh_gr", "new_filter_ricoh_gr_skin"},
-        {"fushi_cc", "196", "new_filter_fushi_cc", "new_filter_fushi_cc_skin"},
-        {"modern_film", "403", "new_movie_lut_modern_film", "new_movie_lut_modern_film_skin"},
-        {"sunny_day", "404", "new_movie_lut_sunny_day", "new_movie_lut_sunny_day_skin"},
-        {"cold_silver_salt", "408", "new_movie_lut_cold_silver_salt", "new_movie_lut_cold_silver_salt_skin"},
-        {"daylight_film", "409", "new_movie_lut_daylight_film", "new_movie_lut_daylight_film_skin"},
-        {"natural_portrait", "179", "new_filter_natural_portrait", "new_filter_natural_portrait_skin"},
-        {"warm_time", "181", "new_filter_warm_time", "new_filter_warm_time_skin"},
-        {"summer_sea_breeze", "175", "new_filter_summer_sea", "new_filter_summer_sea_skin"},
-        {"retro_color", "173", "new_filter_black_mist", "new_filter_black_mist_skin"},
-        {"harbor_wind_night", "177", "new_filter_hk_night", "new_filter_hk_night_skin"},
-        {"blackgold_city", "163", "new_filter_blackgold_city", "new_filter_blackgold_city_skin"},
-        {"cyberpunk", "167", "new_filter_cyberpunk", "new_filter_cyberpunk_skin"},
-        {"provence", "165", "new_filter_provence", "new_filter_provence_skin"},
-        {"withequanimity", "157", "new_filter_withequanimity", "new_filter_withequanimity_skin"}
+    /** 全部 29 款非鲜明录像滤镜 -> assets/ 下 1024x32 PNG 路径。 */
+    private static final Map<String, String> ALL_LUTS = new LinkedHashMap<>();
+    /** 原厂 v4 录像自带但会被 MultiStyle base 列表丢弃的 5 款，统一补回并走 4K App GL。 */
+    private static final String[] STOCK_RETAIN = {"clear_blue", "grapefruit", "night_wind", "marca", "yogurt"};
+    /** 开启 VIDEO_LUT 开关时额外注入的 19 款扩展风格（已剔除重复的 stylecolor_new_zeiss_nature）。 */
+    private static final String[] EXTRA_IDS = {
+        "5207", "5219", "stylecolor_film", "stylecolor_black_and_white",
+        "classicmovie", "fushi_cc", "modern_film", "sunny_day",
+        "cold_silver_salt", "daylight_film", "natural_portrait", "warm_time",
+        "summer_sea_breeze", "retro_color", "harbor_wind_night", "blackgold_city",
+        "cyberpunk", "provence", "withequanimity"
     };
-
-    // Film Style already lists these looks under its own ids, so adding them again would only duplicate rows.
+    /** Film Style 已用独立 ID 展示的同源色表，避免重复出现两份。 */
     private static final String[][] FILM_TWINS = {
         {"film_style_classic", "classicmovie"},
         {"film_style_modern", "modern_film"},
@@ -55,145 +45,146 @@ public final class VideoStyleFix {
         {"film_style_afterglow", "5207"}
     };
 
-    /** 某款滤镜的颜色表在相机安装包里的路径；不是这 22 款就返回 null。 */
-    static String stylePng(String id) {
-        for (String[] style : STYLES) {
-            if (style[0].equals(id)) return "movielut/" + style[2] + ".png";
-        }
-        return null;
+    static {
+        // 8 款原厂录像滤镜（统一走 4K App GL；negative/positive/clear_blue 优先选用 8-bit 满量程版本）
+        ALL_LUTS.put("cold_white", "movielut/new_filter_cold_white.png");
+        ALL_LUTS.put("negative", "newfilter/new_filter_humanities_fuji_nc_v2.png");
+        ALL_LUTS.put("positive", "newfilter/new_filter_positive.png");
+        ALL_LUTS.put("clear_blue", "newfilter/new_filter_clear_blue.png");
+        ALL_LUTS.put("grapefruit", "movielut/new_filter_grapefruit.png");
+        ALL_LUTS.put("night_wind", "movielut/new_filter_nightwind.png");
+        ALL_LUTS.put("marca", "movielut/new_filter_marca.png");
+        ALL_LUTS.put("yogurt", "movielut/new_filter_yogurt.png");
+
+        // 4 款在 movielut/ 下高光压灰/偏色的条目，改用 newfilter/ 满量程原图
+        ALL_LUTS.put("stylecolor_zeiss_nature", "newfilter/new_filter_new_zeiss_nature.png");
+        ALL_LUTS.put("ricoh_gr", "newfilter/new_filter_humanities_ricoh_gr.png");
+        ALL_LUTS.put("provence", "newfilter/new_filter_provence.png");
+        ALL_LUTS.put("withequanimity", "newfilter/new_filter_withequanimity.png");
+
+        // 其余 17 款 Ultra / 胶片 / 旅拍录像 LUT
+        ALL_LUTS.put("5207", "movielut/new_movie_lut_5207.png");
+        ALL_LUTS.put("5219", "movielut/new_movie_lut_5219.png");
+        ALL_LUTS.put("stylecolor_film", "movielut/new_filter_stylecolor_film.png");
+        ALL_LUTS.put("stylecolor_black_and_white", "movielut/new_filter_black_and_white.png");
+        ALL_LUTS.put("classicmovie", "movielut/new_filter_classicmovie.png");
+        ALL_LUTS.put("fushi_cc", "movielut/new_filter_fushi_cc.png");
+        ALL_LUTS.put("modern_film", "movielut/new_movie_lut_modern_film.png");
+        ALL_LUTS.put("sunny_day", "movielut/new_movie_lut_sunny_day.png");
+        ALL_LUTS.put("cold_silver_salt", "movielut/new_movie_lut_cold_silver_salt.png");
+        ALL_LUTS.put("daylight_film", "movielut/new_movie_lut_daylight_film.png");
+        ALL_LUTS.put("natural_portrait", "movielut/new_filter_natural_portrait.png");
+        ALL_LUTS.put("warm_time", "movielut/new_filter_warm_time.png");
+        ALL_LUTS.put("summer_sea_breeze", "movielut/new_filter_summer_sea.png");
+        ALL_LUTS.put("retro_color", "movielut/new_filter_black_mist.png");
+        ALL_LUTS.put("harbor_wind_night", "movielut/new_filter_hk_night.png");
+        ALL_LUTS.put("blackgold_city", "movielut/new_filter_blackgold_city.png");
+        ALL_LUTS.put("cyberpunk", "movielut/new_filter_cyberpunk.png");
     }
 
-    private static boolean hasFilmTwin(List<String> base, String id) {
-        for (String[] twin : FILM_TWINS) {
-            if (twin[1].equals(id)) return base.contains(twin[0]);
-        }
-        return false;
-    }
-
-    private static volatile List<String> checked;
-    private static volatile int lastValue = -1;
+    private static volatile List<String> checkedExtras;
+    private static volatile List<String> checkedRetained;
     private static boolean installed;
 
     private VideoStyleFix() {}
 
-    private static Class<?> cls(ClassLoader cl, String suffix) throws ClassNotFoundException {
-        return Class.forName(CAM + suffix, false, cl);
+    /** 8-bit 优先表在旧机型缺失时的回退路径（如 negative 回退至 movielut/new_filter_negative.png）。 */
+    private static String fallbackPng(String id) {
+        if ("negative".equals(id)) return "movielut/new_filter_negative.png";
+        if ("stylecolor_zeiss_nature".equals(id)) return "newfilter/new_filter_zeiss_nature.png";
+        return null;
     }
 
-    private static boolean png(Context c, String name) {
-        try (InputStream s = c.getAssets().open("movielut/" + name + ".png")) {
+    /** 返回该录像滤镜对应的 1024x32 PNG 资源路径；鲜明或未知 ID 返回 null。 */
+    static String stylePng(String id) {
+        return id == null ? null : ALL_LUTS.get(id);
+    }
+
+    /** 带 Context 校验的解析：若首选 8-bit 满量程表在当前机型不存在则自动回退到兼容表。 */
+    static String resolvePng(Context c, String id) {
+        String primary = stylePng(id);
+        if (primary == null) return null;
+        if (c == null || pngExists(c, primary)) return primary;
+        String fb = fallbackPng(id);
+        return fb != null && pngExists(c, fb) ? fb : primary;
+    }
+
+    private static boolean hasFilmTwin(List<String> list, String id) {
+        for (String[] twin : FILM_TWINS) {
+            if (twin[1].equals(id) && list.contains(twin[0])) return true;
+        }
+        return false;
+    }
+
+    private static boolean pngExists(Context c, String assetPath) {
+        if (assetPath == null) return false;
+        try (InputStream s = c.getAssets().open(assetPath)) {
             return s.read() == 137 && s.read() == 80 && s.read() == 78 && s.read() == 71;
         } catch (Throwable ignored) {
             return false;
         }
     }
 
-    private static synchronized List<String> checkedStyles(Context c, Class<?> arrays) {
-        if (checked != null) return checked;
-        List<String> good = new ArrayList<>();
-        for (String[] style : STYLES) {
+    private static boolean validEntry(Context c, Class<?> arrays, String id) {
+        try {
+            int res = arrays.getField("cfg_movielut_" + id).getInt(null);
+            TypedArray a = c.getResources().obtainTypedArray(res);
             try {
-                int res = arrays.getField("cfg_movielut_" + style[0]).getInt(null);
-                TypedArray a = c.getResources().obtainTypedArray(res);
-                try {
-                    if (a.length() < 7 || a.getString(0) == null || a.getResourceId(5, 0) == 0
-                            || new JSONObject(a.getString(2)).optInt("movieValue", -1) != Integer.parseInt(style[1])) {
-                        continue;
-                    }
-                    if (png(c, style[2]) && png(c, style[3])) good.add(style[0]);
-                } finally {
-                    a.recycle();
-                }
-            } catch (Throwable e) {
-                Log.i(TAG, "movie LUT skipped " + style[0] + ": " + e.getClass().getSimpleName());
+                if (a.length() < 7 || a.getString(0) == null || a.getResourceId(5, 0) == 0) return false;
+            } finally {
+                a.recycle();
             }
+            return resolvePng(c, id) != null && pngExists(c, resolvePng(c, id));
+        } catch (Throwable ignored) {
+            return false;
         }
-        checked = good;
-        Log.i(TAG, "movie LUT validated " + good.size() + "/" + STYLES.length + " styles");
+    }
+
+    private static synchronized List<String> validate(Context c, Class<?> arrays, String[] ids, boolean extras) {
+        List<String> cached = extras ? checkedExtras : checkedRetained;
+        if (cached != null) return cached;
+        List<String> good = new ArrayList<>();
+        for (String id : ids) {
+            if (validEntry(c, arrays, id)) good.add(id);
+        }
+        if (extras) {
+            checkedExtras = Collections.unmodifiableList(good);
+            Trace.i("movie LUT validated extras=" + good.size() + "/" + ids.length);
+        } else {
+            checkedRetained = Collections.unmodifiableList(good);
+        }
         return good;
     }
 
-    private static void report(String where, Object result) {
-        if (!(result instanceof List) || checked == null) return;
+    public static synchronized void install(ClassLoader cl, final boolean injectExtras) {
+        if (installed) return;
         try {
-            List<String> hits = new ArrayList<>();
-            for (Object row : (List<?>) result) {
-                if (row == null || !row.getClass().getName().equals(CAM + "entity.MovieLutDataEntity")) continue;
-                Object id = row.getClass().getField("id").get(row);
-                if (!checked.contains(id)) continue;
-                Object extra = row.getClass().getField("extra").get(row);
-                hits.add(id + "=" + row.getClass().getField("name").get(row) + "/"
-                        + extra.getClass().getField("movieValue").get(extra));
-            }
-            Log.i(TAG, "movie LUT " + where + " rows=" + ((List<?>) result).size() + " hits=" + hits.size());
-        } catch (Throwable e) {
-            Log.i(TAG, "movie LUT item probe: " + e);
-        }
-    }
-
-    private static void observe(ClassLoader cl) {
-        try {
-            Method ui = cls(cl, "additionnew.movielut.MovieLutRecyclerViewManager").getDeclaredMethod(
-                    "init", ViewGroup.class, Context.class, List.class, int.class);
-            XposedBridge.hookMethod(ui, new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam p) {
-                    if (!p.hasThrowable()) report("picker", p.args[2]);
-                }
-            });
-        } catch (Throwable e) {
-            Log.i(TAG, "movie LUT picker probe: " + e);
-        }
-        try {
-            Method map = cls(cl, "additionnew.filter.MovieLutAddition")
-                    .getDeclaredMethod("mapMovieLutParams", int[].class);
-            XposedBridge.hookMethod(map, new XC_MethodHook() {
-                @Override
-                protected void afterHookedMethod(MethodHookParam p) {
-                    if (p.hasThrowable() || !(p.args[0] instanceof int[])) return;
-                    int[] values = (int[]) p.args[0];
-                    if (values.length < 3 || values[0] == lastValue) return;
-                    lastValue = values[0];
-                    Log.i(TAG, "movie LUT native params=" + Arrays.toString(values));
-                }
-            });
-        } catch (Throwable e) {
-            Log.i(TAG, "movie LUT params probe: " + e);
-        }
-    }
-
-    public static synchronized void install(ClassLoader cl, boolean enabled) {
-        if (installed || !enabled) return;
-        try {
-            Class<?> module = cls(cl, "setting.CameraModuleIdInfo");
-            Class<?> lens = cls(cl, "setting.CameraIdInfo");
+            Class<?> module = Class.forName(Cam.PKG + "setting.CameraModuleIdInfo", false, cl);
+            Class<?> lens = Class.forName(Cam.PKG + "setting.CameraIdInfo", false, cl);
             final Method getId = module.getMethod("getModuleId");
             final Method front = lens.getMethod("isFront");
-            final Class<?> arrays = cls(cl, "additionnew.R$array");
-            Class<?> pref = cls(cl, "setting.preference.UIListPreference");
-            final Field context = cls(cl, "setting.preference.ListPreference").getDeclaredField("mContext");
-            context.setAccessible(true);
+            final Class<?> arrays = Class.forName(Cam.PKG + "additionnew.R$array", false, cl);
+            Class<?> pref = Class.forName(Cam.PKG + "setting.preference.UIListPreference", false, cl);
+            final Field context = Cam.findField(pref, "mContext");
             final Method key = pref.getMethod("getKey");
-            Method reset = cls(cl, "setting.SettingSupportManager").getDeclaredMethod("resetMovieLut", module, lens);
+            Method reset = Class.forName(Cam.PKG + "setting.SettingSupportManager", false, cl)
+                    .getDeclaredMethod("resetMovieLut", module, lens);
             Method init = pref.getDeclaredMethod("initPreferenceData", List.class);
 
             XposedBridge.hookMethod(reset, new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam p) {
-                    SCOPE.remove();
+                    IN_VIDEO_REAR.remove();
                     try {
-                        String id = (String) getId.invoke(p.args[0]);
-                        if (("video".equals(id) || "movie_effect".equals(id))
+                        if ("video".equals(getId.invoke(p.args[0]))
                                 && Boolean.FALSE.equals(front.invoke(p.args[1]))) {
-                            SCOPE.set(id);
+                            IN_VIDEO_REAR.set(Boolean.TRUE);
                         }
-                    } catch (Throwable e) {
-                        Log.i(TAG, "movie LUT scope: " + e);
-                    }
+                    } catch (Throwable ignored) {}
                 }
                 @Override
                 protected void afterHookedMethod(MethodHookParam p) {
-                    SCOPE.remove();
+                    IN_VIDEO_REAR.remove();
                 }
             });
 
@@ -201,42 +192,53 @@ public final class VideoStyleFix {
                 @Override
                 @SuppressWarnings("unchecked")
                 protected void beforeHookedMethod(MethodHookParam p) {
-                    String mode = SCOPE.get();
-                    if (mode == null || !(p.args[0] instanceof List)) return;
+                    if (!Boolean.TRUE.equals(IN_VIDEO_REAR.get()) || !(p.args[0] instanceof List)) return;
                     try {
                         if (!KEY.equals(key.invoke(p.thisObject))) return;
                         List<String> base = (List<String>) p.args[0];
-                        boolean isStandard = base.contains("cold_white") && base.contains("negative") && base.contains("positive");
-                        if (!isStandard) return;
+                        Context ctx = (Context) context.get(p.thisObject);
                         List<String> changed = new ArrayList<>(base);
-                        int pos = changed.indexOf("add");
-                        if (pos < 0) pos = changed.size();
-                        for (String id : checkedStyles((Context) context.get(p.thisObject), arrays)) {
-                            if (!changed.contains(id) && !hasFilmTwin(base, id)) changed.add(pos++, id);
+
+                        // 永远剔除压暗高光且与「自然」重名的 stylecolor_new_zeiss_nature
+                        changed.remove("stylecolor_new_zeiss_nature");
+
+                        // 确保被 MultiStyle base 列表丢弃的 5 款原厂滤镜仍在列表里
+                        int afterPositive = changed.indexOf("positive");
+                        if (afterPositive < 0) afterPositive = changed.indexOf("add");
+                        if (afterPositive < 0) afterPositive = changed.size();
+                        else afterPositive++;
+                        for (String id : validate(ctx, arrays, STOCK_RETAIN, false)) {
+                            if (!changed.contains(id)) changed.add(afterPositive++, id);
                         }
-                        if (changed.size() == base.size()) return;
-                        p.args[0] = changed;
-                        Log.i(TAG, "movie LUT request " + mode + " " + base.size() + " -> " + changed.size());
-                    } catch (Throwable e) {
-                        Log.i(TAG, "movie LUT unchanged: " + e);
-                    }
-                }
-                @Override
-                protected void afterHookedMethod(MethodHookParam p) {
-                    String mode = SCOPE.get();
-                    if (mode == null || p.hasThrowable()) return;
-                    try {
-                        if (KEY.equals(key.invoke(p.thisObject))) report(mode, p.getResult());
-                    } catch (Throwable e) {
-                        Log.i(TAG, "movie LUT result: " + e);
+
+                        if (injectExtras) {
+                            int pos = changed.indexOf("add");
+                            if (pos < 0) pos = changed.size();
+                            for (String id : validate(ctx, arrays, EXTRA_IDS, true)) {
+                                if (!changed.contains(id) && !hasFilmTwin(changed, id)) {
+                                    changed.add(pos++, id);
+                                }
+                            }
+                        }
+
+                        List<String> deduped = Cam.dedupByTitle(ctx, arrays, "cfg_movielut_", changed);
+                        if (!deduped.equals(base)) {
+                            p.args[0] = deduped;
+                            Trace.i("movie LUT video " + base.size() + " -> " + deduped.size()
+                                    + " extras=" + injectExtras);
+                        }
+                    } catch (Throwable t) {
+                        Log.w(Cam.TAG, "movie LUT unchanged: " + t);
                     }
                 }
             });
 
             installed = true;
-            observe(cl);
-        } catch (Throwable e) {
-            Log.i(TAG, "movie LUT hooks unavailable: " + e);
+            HealthReport.put("videoLut", injectExtras ? "29" : "stock");
+            Trace.i("movie LUT ready (video-only, dedup, extras=" + injectExtras + ")");
+        } catch (Throwable t) {
+            HealthReport.put("videoLut", "err");
+            Log.w(Cam.TAG, "movie LUT hooks unavailable: " + t);
         }
     }
 }

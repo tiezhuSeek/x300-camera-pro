@@ -19,54 +19,37 @@ import java.lang.reflect.Proxy;
 import java.util.List;
 
 /**
- * 电影风格视频水印（上下黑边 + 机型 / 风格 / 参数文字）。
+ * 电影风格视频水印与统一 4K App GL 录像引擎桥接。
  *
- * X300 相机里有开关、排版和编码尺寸，唯独没有真正作画的 VideoBorderWatermarkAddition 类，
- * AdditionManager 于是给出一个空实现，开关打开也没有任何画面。这里补上这个角色：
- * 录像会话开始时把相机输出接到相机自带的 PAGBorderWatermarkEffectEngine，再由引擎送进编码器；
- * 引擎原本用来画边框的 PAG 素材 X300 没有，所以边框由 BorderPainter 自己画。
- *
- * 驱动不认识的录像滤镜（见 {@link AppLook}）也借这条路上色：没开边框时引擎只上色，不加黑边。
+ * v2.7.0 改进：
+ * - 状态收口至 {@link VideoPipelineSession}，彻底解决切回鲜明粘连与误劫持抓拍；
+ * - 兼容杜比视界（HLG）与 HDR10+（PQ）两种 10-bit 色彩空间；
+ * - 抓拍按 getImageRotation 单遍旋正像素、清零 P3 ICC 错配、写入 SENSOR_TIMESTAMP，
+ *   并在挂载引擎时提前预热 PostDataAddition 避免开录瞬间丢 EXIF。
  */
 public final class FilmWatermarkFix {
-    private static final String CAM = "com.android.camera.";
-    private static final String ADD = CAM + "additionnew.";
+    private static final String ADD = Cam.PKG + "additionnew.";
     private static final String ENGINE = "com.vivo.mediaeffectsdk.motioneffect.camera.pagborderwatermark.";
     private static final String MISSING = ADD + "videoborderwatermark.VideoBorderWatermarkAddition";
 
-    private static volatile Border active;
-    /** The last session could not start the drawing engine, so frames reach the encoder without bars. */
-    private static volatile boolean engineFailed;
-    /** The current session feeds an encoder directly, so rebuilding it could put the engine in between. */
-    private static volatile boolean direct;
-    private static volatile boolean recording;
-    /** Asks isFilmWatermarkOn() on behalf of code that only wants to know whether the engine makes the snapshot. */
-    private static final ThreadLocal<Boolean> SNAPSHOT = new ThreadLocal<>();
+    /** 停录派发编码器事件 / 录像抓拍期间临时放开 isFilmWatermarkOn()。 */
+    private static final ThreadLocal<Boolean> ENGINE_GATE = new ThreadLocal<>();
     private static boolean installed;
 
     private FilmWatermarkFix() {}
 
-    /** True when a look chosen now would miss the recording, and rebuilding the session would fix that. */
-    static boolean canConnect() {
-        return installed && direct && active == null && !recording;
-    }
-
-    /** True while the session still has the engine in between, as built for a look the app colours or for the bars. */
-    static boolean connected() {
-        return installed && active != null && !recording;
-    }
-
-    public static synchronized void install(final ClassLoader cl) {
-        if (installed) return;
+    public static synchronized void install(final ClassLoader cl, final ObfuscatedProfile obf) {
+        if (installed || obf == null || obf.snapshotGate == null) return;
         try {
             Class.forName(MISSING, false, cl);
-            Trace.i("film border: this camera already has its own");
+            HealthReport.put("border", "stock");
+            Trace.i("film border: camera already provides its own");
             return;
         } catch (ClassNotFoundException expected) {
             // The gap this class fills.
         }
         try {
-            final Api api = new Api(cl);
+            final Api api = new Api(cl, obf);
 
             Method create = Class.forName(ADD + "AdditionManager", false, cl)
                     .getDeclaredMethod("createAddition", String.class);
@@ -84,7 +67,6 @@ public final class FilmWatermarkFix {
                 }
             });
 
-            // Without its PAG file the effect stage would only fail on every frame; the engine passes frames through when it is null.
             final Field effect = api.renderClass.getDeclaredField("mEffectEngine");
             effect.setAccessible(true);
             XposedBridge.hookMethod(api.renderClass.getDeclaredMethod("create"), new XC_MethodHook() {
@@ -95,47 +77,52 @@ public final class FilmWatermarkFix {
                     if (unused != null) XposedHelpers.callMethod(unused, "release");
                 }
             });
-            // Runs on the engine's GL thread, before the frame is read back for a snapshot and swapped to the encoder.
             XposedBridge.hookMethod(api.renderClass.getDeclaredMethod("process", long.class, int.class), new XC_MethodHook() {
                 @Override
                 protected void afterHookedMethod(MethodHookParam p) {
-                    Border border = active;
-                    if (border != null && border.render == p.thisObject && Boolean.TRUE.equals(p.getResult())) {
-                        border.painter.draw();
+                    Object cur = VideoPipelineSession.activeBorder();
+                    if (cur instanceof Border) {
+                        Border border = (Border) cur;
+                        if (border.render == p.thisObject && Boolean.TRUE.equals(p.getResult())) {
+                            border.painter.draw();
+                        }
                     }
                 }
             });
-            // Hands the finished frame to the output; the colours go on just before that.
             XposedBridge.hookMethod(api.renderClass.getDeclaredMethod("drawToSurface", int.class), new XC_MethodHook() {
                 @Override
                 protected void beforeHookedMethod(MethodHookParam p) {
-                    Border border = active;
-                    if (border == null || border.render != p.thisObject || border.hdr) return;
-                    p.args[0] = border.colours.paint((Integer) p.args[0], border.width, border.height, AppLook.now);
+                    Object cur = VideoPipelineSession.activeBorder();
+                    if (!(cur instanceof Border)) return;
+                    Border border = (Border) cur;
+                    if (border.render != p.thisObject || border.hdr) return;
+                    p.args[0] = border.colours.paint((Integer) p.args[0], border.width, border.height, VideoPipelineSession.look());
                 }
             });
-            makeRoomForBars(cl, api);
-            snapshotsFromEngine(cl);
+            if (obf.recorder != null) {
+                makeRoomForBars(cl, api, obf.recorder);
+            } else {
+                Trace.w("film border: recorder symbol missing; borders size hook skipped");
+            }
+            hookEngineGates(cl, obf.snapshotGate);
             installed = true;
+            HealthReport.put("border", obf.recorder != null ? "ok" : "lutOnly");
             Trace.i("film border: ready");
         } catch (Throwable t) {
+            HealthReport.put("border", "err");
             Trace.w("film border: unavailable: " + t);
         }
     }
 
-    /**
-     * 相机有两种录制器：MediaCodec 那个（d9.h）会按水印加高画面，录像实际用的 MediaRecorder 那个（z8.f0）不会，
-     * 于是上黑边和最上面一条画面被裁掉。配置编码器期间把尺寸临时加高，配完还原。
-     */
-    private static void makeRoomForBars(ClassLoader cl, final Api api) throws Exception {
-        final Class<?> param = Class.forName(CAM + "mediacodec.api.VMediaEncoderParam", false, cl);
-        final Class<?> bundle = Class.forName(CAM + "mediacodec.api.MultiMediaEncoderParam", false, cl);
+    /** 修正 MediaRecorder 编码尺寸，避免电影上下黑边被裁切。 */
+    private static void makeRoomForBars(ClassLoader cl, final Api api, ObfuscatedProfile.RecorderGroup rec) throws Exception {
+        final Class<?> param = Class.forName(Cam.PKG + "mediacodec.api.VMediaEncoderParam", false, cl);
+        final Class<?> bundle = Class.forName(Cam.PKG + "mediacodec.api.MultiMediaEncoderParam", false, cl);
         final Method bars = param.getDeclaredMethod("isArriFilmWatermarkOn");
         final Method children = bundle.getDeclaredMethod("getMediaEncoderParamList");
         final Field size = param.getDeclaredField("videoEncoderSize");
         size.setAccessible(true);
-        Method configure = Class.forName("z8.f0", false, cl).getDeclaredMethod("e", param, boolean.class);
-        XposedBridge.hookMethod(configure, new XC_MethodHook() {
+        XposedBridge.hookMethod(rec.recorderConfigureMethod, new XC_MethodHook() {
             private final ThreadLocal<Object[]> raised = new ThreadLocal<>();
             @Override
             protected void beforeHookedMethod(MethodHookParam p) {
@@ -146,7 +133,7 @@ public final class FilmWatermarkFix {
                         List<?> list = (List<?>) children.invoke(video);
                         if (list != null && !list.isEmpty()) video = list.get(0);
                     }
-                    if (video == null || engineFailed || !Boolean.TRUE.equals(bars.invoke(video))) return;
+                    if (video == null || VideoPipelineSession.isEngineFailed() || !Boolean.TRUE.equals(bars.invoke(video))) return;
                     Size old = (Size) size.get(video);
                     if (old == null) return;
                     int bar = (Integer) api.borderWidth.invoke(null, Math.max(old.getWidth(), old.getHeight()));
@@ -172,60 +159,79 @@ public final class FilmWatermarkFix {
     }
 
     /**
-     * 录像中拍照：相机只在开着电影边框时才从引擎取画面。只上色不加边框时也要走这条路，否则拍出来的照片没有滤镜。
+     * 停录派发编码器事件（y9.k0.F）按「引擎是否已挂载」放开，
+     * 录像抓拍（y9.b0.w / y9.r0.u）仅在「确实开启电影边框或 LUT 着色」时才走引擎截帧。
      */
-    private static void snapshotsFromEngine(ClassLoader cl) throws Exception {
-        XC_MethodHook asking = new XC_MethodHook() {
+    private static void hookEngineGates(ClassLoader cl, ObfuscatedProfile.SnapshotGateGroup sg) throws Exception {
+        XC_MethodHook snapshotAsk = new XC_MethodHook() {
             @Override
             protected void beforeHookedMethod(MethodHookParam p) {
-                SNAPSHOT.set(active != null);
+                ENGINE_GATE.set(VideoPipelineSession.shouldCaptureFromEngine());
             }
             @Override
             protected void afterHookedMethod(MethodHookParam p) {
-                SNAPSHOT.remove();
+                ENGINE_GATE.remove();
+            }
+        };
+        XC_MethodHook stopAsk = new XC_MethodHook() {
+            @Override
+            protected void beforeHookedMethod(MethodHookParam p) {
+                ENGINE_GATE.set(VideoPipelineSession.isEngineAttached());
+            }
+            @Override
+            protected void afterHookedMethod(MethodHookParam p) {
+                ENGINE_GATE.remove();
             }
         };
         int hits = 0;
-        for (String[] place : new String[][]{{"y9.b0", "w"}, {"y9.r0", "u"}}) {
-            for (Method m : Class.forName(place[0], false, cl).getDeclaredMethods()) {
-                if (!place[1].equals(m.getName()) || m.isBridge()) continue;
-                XposedBridge.hookMethod(m, asking);
-                hits++;
-            }
-        }
-        XposedBridge.hookMethod(Class.forName(CAM + "setting.SettingDependManager", false, cl).getDeclaredMethod("isFilmWatermarkOn"),
+        hits += hookAll(sg.snapshotStateClass, sg.snapshotStateMethodName, snapshotAsk);
+        hits += hookAll(sg.recordingSnapshotClass, sg.recordingSnapshotMethodName, snapshotAsk);
+        hits += hookAll(sg.recordingStopClass, sg.recordingStopMethodName, stopAsk);
+        XposedBridge.hookMethod(
+                Class.forName(Cam.PKG + "setting.SettingDependManager", false, cl).getDeclaredMethod("isFilmWatermarkOn"),
                 new XC_MethodHook() {
                     @Override
                     protected void afterHookedMethod(MethodHookParam p) {
-                        if (Boolean.TRUE.equals(SNAPSHOT.get())) p.setResult(true);
+                        if (Boolean.TRUE.equals(ENGINE_GATE.get())) p.setResult(true);
                     }
                 });
-        if (hits != 2) Trace.w("look: snapshot hooks " + hits + "/2");
+        if (hits < 3) Trace.w("look: engine gate hooks " + hits + "/3");
     }
 
-    /** Camera classes used here, resolved once so a mismatch shows up at start instead of while recording. */
+    private static int hookAll(Class<?> cls, String name, XC_MethodHook hook) {
+        int n = 0;
+        for (Method m : cls.getDeclaredMethods()) {
+            if (!name.equals(m.getName()) || m.isBridge()) continue;
+            XposedBridge.hookMethod(m, hook);
+            n++;
+        }
+        return n;
+    }
+
     private static final class Api {
+        final ObfuscatedProfile.SnapshotGateGroup sg;
         final Class<?> addition, managerApi, names, watermarkGet, recordType, imageType, orientationManager, threads;
         final Class<?> rotationGet, metadataListener, renderClass, captureListener, configBuilder, colorMode, effectType, utils;
         final Constructor<?> engine;
         final Method prepare, start, reset, release, takePicture, borderWidth;
         final Field engineRender, recordSize, recordSurface;
 
-        Api(ClassLoader cl) throws Exception {
+        Api(ClassLoader cl, ObfuscatedProfile obf) throws Exception {
+            this.sg = obf.snapshotGate;
             addition = Class.forName(ADD + "api.IAddition", false, cl);
             managerApi = Class.forName(ADD + "api.IAdditionInnerManager", false, cl);
             names = Class.forName(ADD + "api.AdditionName", false, cl);
             watermarkGet = Class.forName(ADD + "api.watermark.WatermarkAdditionGet", false, cl);
             rotationGet = Class.forName(ADD + "api.imagerotation.ImageRotationAdditionGet", false, cl);
             metadataListener = Class.forName(ADD + "api.postdata.MetadataListener", false, cl);
-            recordType = Class.forName(CAM + "constant.video.RecordType", false, cl);
-            imageType = Class.forName(CAM + "utils.storageutils.storeentity.ImageType", false, cl);
-            orientationManager = Class.forName(CAM + "globalclass.orientation.OrientationManager", false, cl);
-            threads = Class.forName(CAM + "globalclass.ThreadManager", false, cl);
-            utils = Class.forName(CAM + "utils.watermark.WatermarkUtils", false, cl);
+            recordType = Class.forName(Cam.PKG + "constant.video.RecordType", false, cl);
+            imageType = Class.forName(Cam.PKG + "utils.storageutils.storeentity.ImageType", false, cl);
+            orientationManager = Class.forName(Cam.PKG + "globalclass.orientation.OrientationManager", false, cl);
+            threads = Class.forName(Cam.PKG + "globalclass.ThreadManager", false, cl);
+            utils = Class.forName(Cam.PKG + "utils.watermark.WatermarkUtils", false, cl);
             borderWidth = utils.getDeclaredMethod("getBoderderWidth", int.class);
 
-            Class<?> session = Class.forName(CAM + "cameradevice.api.param.SessionParam", false, cl);
+            Class<?> session = Class.forName(Cam.PKG + "cameradevice.api.param.SessionParam", false, cl);
             recordSize = session.getField("recordSize");
             recordSurface = session.getField("recordSurface");
 
@@ -255,17 +261,15 @@ public final class FilmWatermarkFix {
         return XposedHelpers.callMethod(target, name, args);
     }
 
-    /** Answers the few calls the camera makes to the missing addition. */
     private static final class Border implements InvocationHandler {
         private final Api api;
         private final Object manager, controller;
         private final Object metadataTap;
-        // Both hold objects of one GL context, so every engine gets new ones.
         volatile BorderPainter painter = new BorderPainter();
         volatile LookPainter colours = new LookPainter();
         volatile Object render;
         volatile int width, height;
-        volatile boolean hdr;
+        volatile boolean hdr, hdrPq;
         private Size sessionSize;
         private volatile CaptureResult latest;
         private Object engine;
@@ -278,7 +282,9 @@ public final class FilmWatermarkFix {
             this.metadataTap = Proxy.newProxyInstance(api.addition.getClassLoader(), new Class<?>[]{api.metadataListener},
                     (proxy, m, args) -> {
                         if (m.getDeclaringClass() == Object.class) return identity(proxy, m, args);
-                        if ("onMetadataCallback".equals(m.getName())) latest = (CaptureResult) args[1];
+                        if ("onMetadataCallback".equals(m.getName()) && args != null && args.length > 1) {
+                            latest = (CaptureResult) args[1];
+                        }
                         return empty(m.getReturnType());
                     });
         }
@@ -316,15 +322,24 @@ public final class FilmWatermarkFix {
                 case "exit": break;
                 default: return empty(m.getReturnType());
             }
-            // The session command arrives from inside a method that hides the forced flags; isFilmWatermarkOn() needs them.
             StockRoute.suspend();
             try {
                 switch (m.getName()) {
                     case "handleAdditionCommand": command((Object[]) args[0]); break;
                     case "handleModuleEvent": moduleEvent(args[0]); break;
-                    case "onStatePrepareRecording": recording = true; rewind(); tapMetadata(true); break;
-                    case "onStateRecordingStopping": recording = false; rewind(); tapMetadata(false); break;
-                    default: recording = false; direct = false; tapMetadata(false); releaseEngine();
+                    case "onStatePrepareRecording":
+                        VideoPipelineSession.setRecording(true);
+                        rewind();
+                        tapMetadata(true);
+                        break;
+                    case "onStateRecordingStopping":
+                        VideoPipelineSession.setRecording(false);
+                        rewind();
+                        break;
+                    default:
+                        tapMetadata(false);
+                        VideoPipelineSession.resetAll(this);
+                        releaseEngine();
                 }
             } catch (Throwable t) {
                 Trace.w("film border: " + m.getName() + " failed", t);
@@ -355,41 +370,49 @@ public final class FilmWatermarkFix {
 
         private synchronized void createSession(Object session) throws Exception {
             releaseEngine();
-            engineFailed = false;
-            recording = false;
+            VideoPipelineSession.setEngineFailed(false);
+            VideoPipelineSession.setRecording(false);
             boolean bars = depends("isFilmWatermarkOn");
-            // Other recorders bring their own renderer and leave this empty.
-            direct = !bars && api.recordSurface.get(session) != null;
+            boolean canDirect = !bars && api.recordSurface.get(session) != null;
             AppLook look = AppLook.current(settings());
-            if (!bars && (look == null || !direct)) {
-                Trace.i("film border: session " + api.recordSize.get(session) + " left to the driver, look="
-                        + AppLook.selected(settings()) + " direct=" + direct);
+            VideoPipelineSession.setLook(look);
+            if (!bars && (look == null || !canDirect)) {
+                VideoPipelineSession.enterDirect(canDirect);
+                Trace.i("film border: session " + api.recordSize.get(session) + " left direct, look="
+                        + AppLook.selected(settings()) + " direct=" + canDirect);
                 return;
             }
-            engineFailed = true;
+            VideoPipelineSession.setEngineFailed(true);
             Size size = (Size) api.recordSize.get(session);
-            hdr = depends("isDolbyHdrOpen");
+            boolean dolby = depends("isDolbyHdrOpen");
+            boolean hdr10p = depends("isHdrTenPlusOpen");
+            hdr = dolby || hdr10p;
+            hdrPq = hdr10p && !dolby;
             painter = new BorderPainter();
             colours = new LookPainter();
             sessionSize = size;
             Object next = api.engine.newInstance(call(controller, "getContext"));
             render = api.engineRender.get(next);
-            active = this;
+            VideoPipelineSession.attachEngine(this, bars);
             try {
+                String modeName = !hdr ? "SDR_8BIT" : (hdrPq ? "HDR_10BIT_BT2020_PQ" : "HDR_10BIT_BT2020_HLG");
                 Surface input = (Surface) api.prepare.invoke(next, size.getWidth(), size.getHeight(),
-                        constant(api.colorMode, hdr ? "HDR_10BIT_BT2020_HLG" : "SDR_8BIT"));
+                        constant(api.colorMode, modeName));
                 if (input == null) throw new IllegalStateException("engine gave no input surface");
                 api.recordSurface.set(session, input);
                 engine = next;
             } finally {
                 if (engine == null) {
-                    active = null;
+                    VideoPipelineSession.detachEngine(this);
                     render = null;
                     api.release.invoke(next);
                 }
             }
-            engineFailed = false;
-            Trace.i("film border: session " + size + " bars=" + bars + " hdr=" + hdr + " look=" + look);
+            VideoPipelineSession.setEngineFailed(false);
+            // 挂载引擎后即预热 metadata 监听，避免开录瞬间抓拍时 CaptureResult 为空导致缺失 EXIF。
+            tapMetadata(true);
+            Trace.i("film border: session " + size + " bars=" + bars + " hdr=" + hdr
+                    + (hdrPq ? "(PQ)" : hdr ? "(HLG)" : "") + " look=" + look);
         }
 
         private synchronized void rewind() throws Exception {
@@ -397,20 +420,20 @@ public final class FilmWatermarkFix {
         }
 
         private synchronized void releaseEngine() throws Exception {
+            tapMetadata(false);
             Object old = engine;
             engine = null;
             render = null;
-            if (active == this) active = null;
+            VideoPipelineSession.detachEngine(this);
             if (old != null) api.release.invoke(old);
         }
 
         private void moduleEvent(Object event) throws Exception {
-            Object type = call(event, "g");
+            Object type = call(event, api.sg.eventTypeMethodName);
             if (!(type instanceof Enum)
                     || !"EVENT_MODULE_MEDIA_ENCODER_PREPARED_COMPLETE".equals(((Enum<?>) type).name())) return;
             boolean bars = depends("isFilmWatermarkOn");
-            if (bars || engine != null) startRecording((Surface) call(event, "a", 0), bars);
-            else Trace.i("film border: recording straight from the driver, look=" + AppLook.selected(settings()));
+            if (bars || engine != null) startRecording((Surface) call(event, api.sg.eventArgMethodName, 0), bars);
         }
 
         private synchronized void startRecording(Surface encoder, boolean bars) throws Exception {
@@ -425,12 +448,11 @@ public final class FilmWatermarkFix {
             int held = heldAngle();
             this.width = width;
             this.height = height;
-            AppLook.now = AppLook.current(settings);
+            VideoPipelineSession.setLook(AppLook.current(settings));
             Bitmap bottom = !bars ? null
                     : BorderPainter.bottomBar(text("Left"), text("Center"), text("Right"), modelText(settings), width, bar);
             painter.configure(bottom, width, height, bar, held == 90 || held == 180, hdr ? 0.75f : 1f);
 
-            // The engine stretches its input over the whole output, so undo that vertically; camera frames also start at the top row.
             float[] picture = new float[16], output = new float[16];
             Matrix.setIdentityM(output, 0);
             Matrix.setIdentityM(picture, 0);
@@ -441,7 +463,6 @@ public final class FilmWatermarkFix {
             Object config = api.configBuilder.getConstructor().newInstance();
             call(config, "setOutputSurface", encoder);
             call(config, "setOutputSize", width, height);
-            // build() insists on a path; nothing opens it because the effect stage is off.
             api.configBuilder.getMethod("setEffect", android.content.res.AssetManager.class, String.class, api.effectType)
                     .invoke(config, null, "x300-film-border", constant(api.effectType, "THEME"));
             call(config, "setVideoViewportRect", new RectF(0, bar, width, height - bar));
@@ -449,7 +470,8 @@ public final class FilmWatermarkFix {
             call(config, "setOutputMatrix", (Object) output);
             call(config, "setUseHdrColorSpace", hdr);
             api.start.invoke(engine, call(config, "build"));
-            Trace.i("film border: recording " + width + "x" + height + " bar=" + bar + " held=" + held + " look=" + AppLook.now);
+            Trace.i("film border: recording " + width + "x" + height + " bar=" + bar + " held=" + held
+                    + " look=" + VideoPipelineSession.look());
         }
 
         private int heldAngle() {
@@ -457,10 +479,18 @@ public final class FilmWatermarkFix {
                 Object angle = call(addition("ImageRotationAddition"), "get",
                         constant(api.rotationGet, "getDeviceOrientation"), 0);
                 if (angle instanceof Integer) return (Integer) angle;
-            } catch (Throwable ignored) {
-                // The orientation sensor below gives the same answer.
-            }
+            } catch (Throwable ignored) {}
             return deviceAngle();
+        }
+
+        private int imageRotationAngle() {
+            try {
+                Object angle = call(addition("ImageRotationAddition"), "get",
+                        constant(api.rotationGet, "getImageRotation"), 0);
+                if (angle instanceof Integer) return (Integer) angle;
+            } catch (Throwable ignored) {}
+            // 后置传感器默认顺时针 90°
+            return (90 + deviceAngle()) % 360;
         }
 
         private int deviceAngle() {
@@ -490,12 +520,13 @@ public final class FilmWatermarkFix {
 
         private void tapMetadata(boolean on) throws Exception {
             if (on == tapping || (on && engine == null && !depends("isFilmWatermarkOn"))) return;
-            call(addition("PostDataAddition"), on ? "addListener" : "removeListener", metadataTap);
+            Object post = addition("PostDataAddition");
+            if (post == null) return;
+            call(post, on ? "addListener" : "removeListener", metadataTap);
             tapping = on;
             if (!on) latest = null;
         }
 
-        /** 录像中拍照：从带边框的画面取一帧，交回相机自己的存图流程。 */
         private synchronized void capture(final Object request) throws Exception {
             if (engine == null && !depends("isFilmWatermarkOn")) return;
             final Object bundle = request.getClass().getMethod("getStorageBundle").invoke(request);
@@ -504,14 +535,34 @@ public final class FilmWatermarkFix {
                 giveUp(bundle, "no engine");
                 return;
             }
-            if (latest != null) call(bundle, "j1", latest);
-            call(bundle, "d1", constant(api.imageType, "BITMAP"));
-            call(bundle, "r", deviceAngle());
+            CaptureResult meta = latest;
+            if (meta != null) {
+                call(bundle, api.sg.bundleSetCaptureResult, meta);
+                if (api.sg.hasSensorTs) {
+                    Long ts = meta.get(CaptureResult.SENSOR_TIMESTAMP);
+                    if (ts != null) call(bundle, api.sg.bundleSetSensorTs, ts.longValue());
+                }
+            }
+            // 读取相机为当前竖/横拍计算好的图像旋正角（Portrait=90, Landscape=0/180, UpsideDown=270）
+            int rot = imageRotationAngle();
+            if (api.sg.hasGetOrientation) {
+                try {
+                    Object existing = call(bundle, api.sg.bundleGetOrientation);
+                    if (existing instanceof Integer) rot = (Integer) existing;
+                } catch (Throwable ignored) {}
+            }
+            final int rotation = BorderPainter.normalizeRotation(rot);
+            final boolean isPq = this.hdrPq;
+            call(bundle, api.sg.bundleSetImageType, constant(api.imageType, "BITMAP"));
+            // 抓拍像素将直接旋正为直立 sRGB，显式清零 P3 ICC 避免相册过饱和偏色。
+            if (api.sg.hasP3Flag) call(bundle, api.sg.bundleSetP3Flag, 0);
+            call(bundle, api.sg.bundleSetOrientation, 0);
+
             Object listener = Proxy.newProxyInstance(api.addition.getClassLoader(), new Class<?>[]{api.captureListener},
                     (proxy, m, args) -> {
                         if (m.getDeclaringClass() == Object.class) return identity(proxy, m, args);
                         try {
-                            if ("onCaptureResult".equals(m.getName())) save(request, bundle, args[0]);
+                            if ("onCaptureResult".equals(m.getName())) save(request, bundle, args[0], rotation, isPq);
                             else giveUp(bundle, String.valueOf(args[1]));
                         } catch (Throwable t) {
                             Trace.w("film border: snapshot failed", t);
@@ -520,21 +571,22 @@ public final class FilmWatermarkFix {
                         return null;
                     });
             Handler saver = (Handler) XposedHelpers.callStaticMethod(api.threads, "imageSaveHandler");
-            api.takePicture.invoke(engine, (Long) call(bundle, "K"), saver, listener);
+            api.takePicture.invoke(engine, (Long) call(bundle, api.sg.bundleGetTimestamp), saver, listener);
         }
 
-        private void save(Object request, Object bundle, Object frame) {
+        private void save(Object request, Object bundle, Object frame, int rotation, boolean pq) {
             boolean tenBit = "RGBA_1010102".equals(String.valueOf(XposedHelpers.getObjectField(frame, "format")));
             Bitmap picture = BorderPainter.snapshot((byte[]) XposedHelpers.getObjectField(frame, "data"),
                     (Integer) XposedHelpers.getObjectField(frame, "width"),
-                    (Integer) XposedHelpers.getObjectField(frame, "height"), tenBit);
-            call(bundle, "O0", picture);
+                    (Integer) XposedHelpers.getObjectField(frame, "height"), tenBit, pq, rotation);
+            call(bundle, api.sg.bundleSetBitmap, picture);
             call(call(controller, "getISaveManager"), "enqueueNonVifSavingRequest", request);
         }
 
         private void giveUp(Object bundle, String why) {
             Trace.w("film border: snapshot dropped: " + why);
-            call(call(controller, "getISaveManager"), "removePhotoSavingRequest", (Long) call(bundle, "b"));
+            call(call(controller, "getISaveManager"), "removePhotoSavingRequest",
+                    (Long) call(bundle, api.sg.bundleGetRequestId));
         }
     }
 }

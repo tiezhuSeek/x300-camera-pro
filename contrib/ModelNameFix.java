@@ -61,6 +61,7 @@ public final class ModelNameFix {
                 }
             });
             installed = true;
+            HealthReport.put("model", "ok");
             Log.i(TAG, "watermark model text = " + model);
         } catch (Throwable t) {
             Log.w(TAG, "watermark model text unchanged: " + t);

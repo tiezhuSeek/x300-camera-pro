@@ -18,7 +18,8 @@ Thumbs.db
 # Local decompiled / unpacked / test directories
 inspect/
 s60/
-test/
+test/*
+!test/UnitTests.java
 baseline/
 film-assets/
 tools/
